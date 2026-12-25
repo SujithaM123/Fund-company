@@ -1,0 +1,103 @@
+package com.dtcc.intern.demo.rules;
+
+import com.dtcc.intern.demo.dto.OrderFact;
+import com.dtcc.intern.demo.dto.AccountFact;
+import com.dtcc.intern.demo.dto.SecurityFact;
+import com.dtcc.intern.demo.dto.ValidationResult;
+import com.dtcc.intern.demo.exception.RuleCode;
+
+// Validation rules shared by every order type and by both stages (RECEIPT and FINAL).
+// Rules only inspect facts supplied by Java; they never access the database.
+// Salience fixes which violation is reported as the primary error code.
+
+global ValidationResult result;
+
+rule "Order type is valid"
+    salience 100
+when
+    $o : OrderFact( !validType )
+then
+    result.reject(RuleCode.FC_CONTRACT, "Unknown order_type_code: " + $o.orderTypeCode());
+end
+
+rule "Order is not a duplicate"
+    salience 95
+when
+    OrderFact( duplicate )
+then
+    result.reject(RuleCode.FC_DUPLICATE, "A confirmation already exists for this order reference");
+end
+
+rule "Distributor account exists and is active"
+    salience 90
+when
+    $a : AccountFact( !exists || !active )
+then
+    result.reject(RuleCode.FC_ACC_ACTIVE, "Distributor account missing or inactive: " + $a.distAccId());
+end
+
+rule "Source security exists and is active"
+    salience 85
+when
+    $s : SecurityFact( role == "SOURCE", !exists || !active )
+then
+    result.reject(RuleCode.FC_SEC_ACTIVE, "Security missing or inactive: " + $s.securityId());
+end
+
+rule "Amount orders carry exactly the amount child"
+    salience 70
+when
+    $o : OrderFact( validType, orderTypeCode in ("P01", "R01"),
+                    !hasAmountChild || hasSharesChild || hasExchangeChild )
+then
+    result.reject(RuleCode.FC_CONTRACT, $o.orderTypeCode() + " requires exactly the amount child");
+end
+
+rule "Redemption by shares carries exactly the shares child"
+    salience 70
+when
+    OrderFact( validType, orderTypeCode == "R02", !hasSharesChild || hasAmountChild || hasExchangeChild )
+then
+    result.reject(RuleCode.FC_CONTRACT, "R02 requires exactly the shares child");
+end
+
+rule "Full liquidation carries no child"
+    salience 70
+when
+    OrderFact( validType, orderTypeCode == "R03", hasAmountChild || hasSharesChild || hasExchangeChild )
+then
+    result.reject(RuleCode.FC_CONTRACT, "R03 (full liquidation) must have no child row");
+end
+
+rule "Exchange carries exactly the exchange child"
+    salience 70
+when
+    OrderFact( validType, orderTypeCode == "E01", !hasExchangeChild || hasAmountChild || hasSharesChild )
+then
+    result.reject(RuleCode.FC_CONTRACT, "E01 requires exactly the exchange child");
+end
+
+rule "Amount is positive"
+    salience 65
+when
+    $o : OrderFact( orderTypeCode in ("P01", "R01"), hasAmountChild, amount != null, amount.signum() <= 0 )
+then
+    result.reject(RuleCode.FC_SHARES_POSITIVE, "Amount must be positive");
+end
+
+rule "Shares are positive"
+    salience 65
+when
+    OrderFact( orderTypeCode in ("R02", "E01"), hasSharesChild || hasExchangeChild, shares != null, shares.signum() <= 0 )
+then
+    result.reject(RuleCode.FC_SHARES_POSITIVE, "Shares must be positive");
+end
+
+rule "Order currency matches security currency"
+    salience 60
+when
+    OrderFact( orderTypeCode in ("P01", "R01"), hasAmountChild, $c : amountCurrency )
+    SecurityFact( role == "SOURCE", exists, currencyCode == null || currencyCode != $c )
+then
+    result.reject(RuleCode.FC_CCY_MATCH, "Order currency does not match security currency");
+end

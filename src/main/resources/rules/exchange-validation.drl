@@ -1,0 +1,70 @@
+package com.dtcc.intern.demo.rules;
+
+import com.dtcc.intern.demo.dto.OrderFact;
+import com.dtcc.intern.demo.dto.SecurityFact;
+import com.dtcc.intern.demo.dto.HoldingFact;
+import com.dtcc.intern.demo.exception.RuleCode;
+
+// E01 - Exchange. The destination SecurityFact is only supplied for exchange orders.
+
+rule "Exchange destination security exists and is active"
+    salience 80
+when
+    $d : SecurityFact( role == "DESTINATION", !exists || !active )
+then
+    result.reject(RuleCode.FC_SEC_ACTIVE, "Exchange destination security missing or inactive: " + $d.securityId());
+end
+
+rule "Exchange source and destination differ"
+    salience 75
+when
+    OrderFact( orderTypeCode == "E01", hasExchangeChild, destinationSecurityId == sourceSecurityId )
+then
+    result.reject(RuleCode.FC_EX_DIFF_SEC, "Exchange destination must differ from source security");
+end
+
+rule "Exchange securities belong to the same fund family"
+    salience 70
+when
+    SecurityFact( role == "SOURCE", exists, $family : fundFamilyId )
+    SecurityFact( role == "DESTINATION", exists, fundFamilyId != $family )
+then
+    result.reject(RuleCode.FC_EX_SAME_FAMILY, "Exchange source and destination must be in the same fund family");
+end
+
+rule "Exchange securities share a currency"
+    salience 65
+when
+    SecurityFact( role == "SOURCE", exists, $c : currencyCode )
+    SecurityFact( role == "DESTINATION", exists, currencyCode == null || $c == null || currencyCode != $c )
+then
+    result.reject(RuleCode.FC_CCY_MATCH, "Exchange source and destination currencies must match (no FX)");
+end
+
+rule "Exchange shares do not exceed actual holdings"
+    salience 60
+when
+    OrderFact( orderTypeCode == "E01", hasExchangeChild, $q : shares )
+    HoldingFact( holdings.compareTo($q) < 0 )
+then
+    result.reject(RuleCode.FC_SHARES_ACTUAL, "Requested exchange shares exceed actual holdings");
+end
+
+rule "Exchange proceeds satisfy the destination minimum"
+    salience 40
+when
+    OrderFact( stage == "FINAL", orderTypeCode == "E01" )
+    SecurityFact( role == "DESTINATION", exists, minimumInvestment != null, $min : minimumInvestment )
+    HoldingFact( pricedAmount.compareTo($min) < 0 )
+then
+    result.reject(RuleCode.FC_EX_MIN_ACTUAL, "Exchange proceeds below destination minimum investment");
+end
+
+rule "Exchange proceeds and destination units do not round to zero"
+    salience 10
+when
+    OrderFact( stage == "FINAL", orderTypeCode == "E01" )
+    HoldingFact( pricedAmount.signum() <= 0 || destinationUnits == null || destinationUnits.signum() <= 0 )
+then
+    result.reject(RuleCode.FC_PRECISION, "Exchange proceeds or destination units rounded to zero");
+end

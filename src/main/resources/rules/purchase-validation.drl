@@ -1,0 +1,26 @@
+package com.dtcc.intern.demo.rules;
+
+import com.dtcc.intern.demo.dto.OrderFact;
+import com.dtcc.intern.demo.dto.SecurityFact;
+import com.dtcc.intern.demo.dto.HoldingFact;
+import com.dtcc.intern.demo.exception.RuleCode;
+
+// P01 - Purchase.
+
+rule "Purchase amount satisfies the minimum investment"
+    salience 50
+when
+    SecurityFact( role == "SOURCE", exists, minimumInvestment != null, $min : minimumInvestment )
+    OrderFact( orderTypeCode == "P01", hasAmountChild, amount != null, amount.compareTo($min) < 0 )
+then
+    result.reject(RuleCode.FC_MIN_INV, "Purchase amount below minimum investment");
+end
+
+rule "Purchase units do not round to zero"
+    salience 10
+when
+    OrderFact( stage == "FINAL", orderTypeCode == "P01" )
+    HoldingFact( pricedUnits.signum() <= 0 )
+then
+    result.reject(RuleCode.FC_PRECISION, "Purchase units rounded to zero");
+end

@@ -1,0 +1,53 @@
+package com.dtcc.intern.demo.rules;
+
+import com.dtcc.intern.demo.dto.OrderFact;
+import com.dtcc.intern.demo.dto.HoldingFact;
+import com.dtcc.intern.demo.exception.RuleCode;
+
+// R01 / R02 / R03 - redemptions. Every holdings rule needs a HoldingFact, which Java supplies
+// only for the FINAL stage (after the applicable NAV exists, under the position row lock).
+
+rule "R01 requested amount does not exceed actual holding value"
+    salience 60
+when
+    OrderFact( orderTypeCode == "R01", hasAmountChild, $a : amount )
+    HoldingFact( actualValue.compareTo($a) < 0 )
+then
+    result.reject(RuleCode.FC_VALUE_ACTUAL, "Requested amount exceeds actual holding value");
+end
+
+rule "R01 rounded redemption units do not exceed actual holdings"
+    salience 55
+when
+    OrderFact( orderTypeCode == "R01", hasAmountChild, $a : amount )
+    HoldingFact( actualValue.compareTo($a) >= 0, pricedUnits.compareTo(holdings) > 0 )
+then
+    result.reject(RuleCode.FC_VALUE_ACTUAL, "Rounded redemption units exceed actual holdings");
+end
+
+rule "R02 requested shares do not exceed actual holdings"
+    salience 60
+when
+    OrderFact( orderTypeCode == "R02", hasSharesChild, $q : shares )
+    HoldingFact( holdings.compareTo($q) < 0 )
+then
+    result.reject(RuleCode.FC_SHARES_ACTUAL, "Requested shares exceed actual holdings");
+end
+
+rule "R03 full liquidation requires non-zero holdings"
+    salience 60
+when
+    OrderFact( orderTypeCode == "R03" )
+    HoldingFact( holdings.signum() <= 0 )
+then
+    result.reject(RuleCode.FC_SHARES_ACTUAL, "No actual holdings to liquidate");
+end
+
+rule "Redemption units and amount do not round to zero"
+    salience 10
+when
+    OrderFact( stage == "FINAL", orderTypeCode in ("R01", "R02", "R03") )
+    HoldingFact( pricedUnits.signum() <= 0 || pricedAmount.signum() <= 0 )
+then
+    result.reject(RuleCode.FC_PRECISION, "Redemption units or amount rounded to zero");
+end
