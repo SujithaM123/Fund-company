@@ -1,9 +1,6 @@
 package com.dtcc.intern.demo.repository;
 
-import com.dtcc.intern.demo.dto.PageResponse;
 import com.dtcc.intern.demo.entity.Nav;
-import org.springframework.data.domain.Page;
-import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -12,6 +9,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 
 public interface NavRepository extends JpaRepository<Nav, Nav.Key> {
@@ -36,13 +34,11 @@ public interface NavRepository extends JpaRepository<Nav, Nav.Key> {
         return insertNav(securityId, navDate, navValue) > 0;
     }
 
-    @Query(value = "select n from Nav n where (cast(:navDate as LocalDate) is null or n.navDate = :navDate) "
-            + "and (:securityId is null or n.securityId = :securityId) order by n.navDate desc, n.securityId",
-            countQuery = "select count(n) from Nav n where (cast(:navDate as LocalDate) is null or n.navDate = :navDate) "
-                    + "and (:securityId is null or n.securityId = :securityId)")
-    Page<Nav> search(@Param("navDate") LocalDate navDate, @Param("securityId") String securityId, Pageable pageable);
+    /** All NAVs of one date, optionally for one security, ordered by security id. */
+    @Query("select n from Nav n where n.navDate = :navDate and (:securityId is null or n.securityId = :securityId) order by n.securityId")
+    List<Nav> findByDate(@Param("navDate") LocalDate navDate, @Param("securityId") String securityId);
 
-    default PageResponse<Nav> findPage(LocalDate navDate, String securityId, int page, int size) {
-        return Paging.toResponse(search(navDate, Paging.blankToNull(securityId), Paging.of(page, size)), page, size);
+    default List<Nav> findForDate(LocalDate navDate, String securityId) {
+        return findByDate(navDate, Paging.blankToNull(securityId));
     }
 }

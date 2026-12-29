@@ -2,6 +2,8 @@ package com.dtcc.intern.demo;
 
 import com.dtcc.intern.demo.dto.PhaseResult;
 import com.dtcc.intern.demo.exception.PhaseBlockedException;
+import com.dtcc.intern.demo.scheduler.NavScheduler;
+import com.dtcc.intern.demo.service.NavService;
 import com.dtcc.intern.demo.service.ReceiptProcessingService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -25,7 +27,10 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -45,7 +50,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
 /**
- * MILESTONE 1 - receipt stage only (no NAV, execution, positions, reconciliation). Real-PostgreSQL workflow tests against a DISPOSABLE test database that already contains the 20 fc_
+ * MILESTONES 1-3 - receipt stage, NAV simulation and the NAV scheduler (no pricing, execution, positions, reconciliation). Real-PostgreSQL workflow tests against a DISPOSABLE test database that already contains the 20 fc_
  * tables of the FINAL schema (see README). Before every test the data tables are emptied and the FINAL seed
  * script (db/02-postgresql-seed-...) is loaded again, so every test starts from exactly the office seed data:
  * 8 securities, 4 distributor accounts, 6 orders (17-digit references, trade date 2026-12-17), 3 positions,
@@ -90,6 +95,8 @@ class PostgresWorkflowTest {
     private MockMvc mvc;
     @Autowired
     private ReceiptProcessingService receipt;
+    @Autowired
+    private NavService navService;
 
     // ------------------------------------------------------------------ fixture
 
@@ -415,6 +422,129 @@ class PostgresWorkflowTest {
                 .andExpect(jsonPath("$.items[*].deliveryStatus", org.hamcrest.Matchers.everyItem(org.hamcrest.Matchers.equalTo("PENDING"))));
         mvc.perform(post("/api/phases/receipt")).andExpect(MockMvcResultMatchers.status().isBadRequest());
         mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isNotFound());
+    }
+
+    // ------------------------------------------------------------------ order retrieval by reference id
+
+    @Test
+    void orderByReferenceId_returnsAllDetailsOfEveryOrderType_and404ForUnknown() throws Exception {
+        receipt.processTradeDate(DATE);
+
+        mvc.perform(get("/api/query/orders/" + R1)).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.referenceId").value(R1)).andExpect(jsonPath("$.messageId").value("MSG001"))
+                .andExpect(jsonPath("$.orderTypeCode").value("P01")).andExpect(jsonPath("$.distAccId").value("ACC0122"))
+                .andExpect(jsonPath("$.securityId").value(A)).andExpect(jsonPath("$.tradeDate").value("2026-12-17"))
+                .andExpect(jsonPath("$.status").value("WAITING_FOR_NAV"))
+                .andExpect(jsonPath("$.amount").value(10000.0)).andExpect(jsonPath("$.currencyCode").value("USD"));
+        mvc.perform(get("/api/query/orders/" + R4)).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.orderTypeCode").value("R02")).andExpect(jsonPath("$.shares").value(75.5));
+        mvc.perform(get("/api/query/orders/" + R6)).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.orderTypeCode").value("E01")).andExpect(jsonPath("$.destinationSecurityId").value(B))
+                .andExpect(jsonPath("$.shares").value(30.0));
+        mvc.perform(get("/api/query/orders/" + R5)).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.orderTypeCode").value("R03")).andExpect(jsonPath("$.amount").doesNotExist());
+        mvc.perform(get("/api/query/orders/NOPE")).andExpect(MockMvcResultMatchers.status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404)).andExpect(jsonPath("$.message").value("Order not found: NOPE"));
+    }
+
+    @Test
+    void orderListing_dateAndStatusAreOptional_pagingHasDefaults_andBadInputIs400() throws Exception {
+        mvc.perform(get("/api/query/orders")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(6)).andExpect(jsonPath("$.page").value(0)).andExpect(jsonPath("$.size").value(50));
+        mvc.perform(get("/api/query/orders").param("status", "RECEIVED")).andExpect(jsonPath("$.totalElements").value(6));
+        mvc.perform(get("/api/query/orders").param("date", "2026-12-18")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/query/orders").param("date", "2026-12-17").param("status", "CONFIRMED")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/query/orders").param("size", "2")).andExpect(jsonPath("$.items.length()").value(2)).andExpect(jsonPath("$.totalPages").value(3));
+        mvc.perform(get("/api/query/orders").param("size", "500")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+        mvc.perform(get("/api/query/orders").param("date", "17-12-2026")).andExpect(MockMvcResultMatchers.status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid value for parameter 'date'"));
+    }
+
+    @Test
+    void inboxAndOutbox_filtersAndDefaults() throws Exception {
+        receipt.processTradeDate(DATE);
+        mvc.perform(get("/api/query/inbox")).andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get("/api/query/inbox").param("messageType", "POSITION_SNAPSHOT")).andExpect(jsonPath("$.totalElements").value(1));
+        mvc.perform(get("/api/query/inbox").param("status", "PROCESSED")).andExpect(jsonPath("$.items[0].messageId").value("MSG001"));
+        mvc.perform(get("/api/query/outbox")).andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.totalElements").value(6));
+        mvc.perform(get("/api/query/outbox").param("messageType", "REJECTION")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/query/outbox").param("deliveryStatus", "PENDING")).andExpect(jsonPath("$.totalElements").value(6));
+        mvc.perform(get("/api/query/outbox").param("deliveryStatus", "SENT")).andExpect(jsonPath("$.totalElements").value(0));
+    }
+
+    // ------------------------------------------------------------------ NAV simulation, retrieval, duplicate prevention
+
+    @Test
+    void navEndpoint_withoutHistoryGeneratesNothing_bootstrapIsExplicit_andARerunNeverOverwrites() throws Exception {
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.counts.generated").value(0)).andExpect(jsonPath("$.counts.skippedMissingPreviousNav").value(SECURITIES));
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl")).as("nothing is bootstrapped automatically").isZero();
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("bootstrap", "true").param("fluctuation", "0").param("seed", "1"))
+                .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.counts.generated").value(SECURITIES))
+                .andExpect(jsonPath("$.messages[1]").value("Bootstrap: 8 created, 0 already existing"));
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", PREVIOUS)).isEqualTo(SECURITIES);
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17")).andExpect(jsonPath("$.length()").value(SECURITIES))
+                .andExpect(jsonPath("$[0].securityId").value(A)).andExpect(jsonPath("$[0].navValue").value(10.0));
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", B)).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].securityId").value(B)).andExpect(jsonPath("$[0].navValue").value(20.0));
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-16").param("securityId", C)).andExpect(jsonPath("$[0].navValue").value(25.0));
+
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("fluctuation", "0.5").param("seed", "2"))
+                .andExpect(jsonPath("$.counts.generated").value(0)).andExpect(jsonPath("$.counts.alreadyExisting").value(SECURITIES));
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", B)).andExpect(jsonPath("$[0].navValue").value(20.0));
+
+        mvc.perform(get("/api/query/nav")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-19")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("fluctuation", "1")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+    }
+
+    @Test
+    void navFluctuation_staysWithinTheConfiguredRange_andUsesThePreviousTradingDay() {
+        navService.bootstrapPreviousDay(DATE);
+        navService.generateNav(DATE, null, 7L);       // default fluctuation 0.10
+
+        List<BigDecimal> previous = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, PREVIOUS);
+        List<BigDecimal> today = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE);
+        assertThat(today).hasSize(SECURITIES);
+        for (int i = 0; i < SECURITIES; i++) {
+            assertThat(today.get(i)).isBetween(previous.get(i).multiply(new BigDecimal("0.90")), previous.get(i).multiply(new BigDecimal("1.10")));
+        }
+        // Monday 2026-12-21: its previous trading day is Friday 2026-12-18, which has no NAV, so every security is skipped.
+        PhaseResult monday = navService.generateNav(LocalDate.of(2026, 12, 21), null, 7L);
+        assertThat(monday.counts()).containsEntry("generated", 0).containsEntry("skippedMissingPreviousNav", SECURITIES);
+    }
+
+    // ------------------------------------------------------------------ 4 PM scheduler against the real database
+
+    private NavScheduler schedulerAt(String utcInstant) {
+        return new NavScheduler(navService, Clock.fixed(Instant.parse(utcInstant), ZoneOffset.UTC), "America/New_York");
+    }
+
+    @Test
+    void scheduler_generatesNavOnce_neverOverwrites_andNeverBootstrapsMissingHistory() {
+        schedulerAt("2026-12-17T21:00:00Z").run();      // 16:00 New York, but there is no previous-day NAV yet
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl")).as("no automatic bootstrap").isZero();
+
+        navService.bootstrapPreviousDay(DATE);           // explicit, manual bootstrap
+        schedulerAt("2026-12-17T21:00:00Z").run();
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", DATE)).isEqualTo(SECURITIES);
+        List<BigDecimal> first = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE);
+
+        schedulerAt("2026-12-17T21:00:05Z").run();      // restart / rerun: idempotent
+        assertThat(jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE))
+                .containsExactlyElementsOf(first);
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl")).isEqualTo(2 * SECURITIES);
+        assertThat(count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status <> 'RECEIVED'")).as("the scheduler only generates NAV").isZero();
+    }
+
+    @Test
+    void scheduler_onAWeekend_failsSafely_andCreatesNothing() {
+        navService.bootstrapPreviousDay(DATE);
+        schedulerAt("2026-12-19T21:00:00Z").run();       // Saturday: logged, not thrown
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", LocalDate.of(2026, 12, 19))).isZero();
     }
 
     // ------------------------------------------------------------------ final seed, identifiers, message_id

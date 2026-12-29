@@ -34,16 +34,18 @@ public class QueryController {
     }
 
     @GetMapping("/orders")
-    @Operation(summary = "Inbound orders with their child data, filterable and paginated")
+    @Operation(summary = "List inbound orders (optionally by trade date and/or status), paginated")
     public PageResponse<OrderResponse> orders(@RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate date,
                                               @RequestParam(required = false) String status,
-                                              @RequestParam(required = false) String orderType,
-                                              @RequestParam(required = false) String distAccId,
-                                              @RequestParam(required = false) String securityId,
-                                              @RequestParam(required = false) String messageId,
                                               @RequestParam(defaultValue = "0") int page,
                                               @RequestParam(defaultValue = "50") int size) {
-        return queryService.orders(date, status, orderType, distAccId, securityId, messageId, page, size);
+        return queryService.orders(date, status, page, size);
+    }
+
+    @GetMapping("/orders/{referenceId}")
+    @Operation(summary = "One order with all its details, found by reference id alone (404 if it does not exist)")
+    public OrderResponse order(@PathVariable String referenceId) {
+        return queryService.order(referenceId);
     }
 
     @GetMapping("/orders/{referenceId}/history")
@@ -53,32 +55,27 @@ public class QueryController {
     }
 
     @GetMapping("/nav")
-    @Operation(summary = "Stored NAV values, filterable by date and security")
-    public PageResponse<NavResponse> nav(@RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate date,
-                                         @RequestParam(required = false) String securityId,
-                                         @RequestParam(defaultValue = "0") int page,
-                                         @RequestParam(defaultValue = "50") int size) {
-        return queryService.nav(date, securityId, page, size);
+    @Operation(summary = "NAV of every security for the date, or of one security when securityId is given")
+    public List<NavResponse> nav(@RequestParam @DateTimeFormat(pattern = DATE) LocalDate date,
+                                 @RequestParam(required = false) String securityId) {
+        return queryService.nav(date, securityId);
     }
 
     @GetMapping("/inbox")
     @Operation(summary = "Incoming messages with processing status and, for order batches, the count of orders per order status")
     public PageResponse<InboxResponse> inbox(@RequestParam(required = false) String messageType,
                                              @RequestParam(required = false) String status,
-                                             @RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate receivedDate,
                                              @RequestParam(defaultValue = "0") int page,
                                              @RequestParam(defaultValue = "50") int size) {
-        return queryService.inbox(messageType, status, receivedDate, page, size);
+        return queryService.inbox(messageType, status, page, size);
     }
 
     @GetMapping("/outbox")
-    @Operation(summary = "Stored outgoing messages (ACK and REJECTION in milestone 1); delivery status stays PENDING in this phase")
+    @Operation(summary = "Stored outgoing messages (ACK and REJECTION so far); delivery status stays PENDING in this phase")
     public PageResponse<OutboxResponse> outbox(@RequestParam(required = false) String messageType,
-                                              @RequestParam(required = false) String deliveryStatus,
-                                              @RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate createdFrom,
-                                              @RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate createdTo,
-                                              @RequestParam(defaultValue = "0") int page,
-                                              @RequestParam(defaultValue = "50") int size) {
-        return queryService.outbox(messageType, deliveryStatus, createdFrom, createdTo, page, size);
+                                               @RequestParam(required = false) String deliveryStatus,
+                                               @RequestParam(defaultValue = "0") int page,
+                                               @RequestParam(defaultValue = "50") int size) {
+        return queryService.outbox(messageType, deliveryStatus, page, size);
     }
 }

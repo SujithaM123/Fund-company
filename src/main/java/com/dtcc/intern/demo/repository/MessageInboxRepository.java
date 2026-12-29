@@ -11,8 +11,6 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -29,23 +27,18 @@ public interface MessageInboxRepository extends JpaRepository<MessageInbox, Stri
 
     @Query(value = "select m from MessageInbox m where (:messageType is null or m.messageType = :messageType) "
             + "and (:status is null or m.processingStatus = :status) "
-            + "and (cast(:from as LocalDateTime) is null or m.receivedAt >= :from) and (cast(:to as LocalDateTime) is null or m.receivedAt < :to) "
             + "order by m.receivedAt desc, m.messageId",
             countQuery = "select count(m) from MessageInbox m where (:messageType is null or m.messageType = :messageType) "
-                    + "and (:status is null or m.processingStatus = :status) "
-                    + "and (cast(:from as LocalDateTime) is null or m.receivedAt >= :from) and (cast(:to as LocalDateTime) is null or m.receivedAt < :to)")
-    Page<MessageInbox> search(@Param("messageType") String messageType, @Param("status") String status,
-                              @Param("from") LocalDateTime from, @Param("to") LocalDateTime to, Pageable pageable);
+                    + "and (:status is null or m.processingStatus = :status)")
+    Page<MessageInbox> search(@Param("messageType") String messageType, @Param("status") String status, Pageable pageable);
 
     /** Order counts per status for the given messages: rows of (message_id, status, count). */
     @Query("select o.messageId, o.status, count(o) from InboundOrderMaster o where o.messageId in :messageIds "
             + "group by o.messageId, o.status order by o.messageId, o.status")
     List<Object[]> orderCountsByStatus(@Param("messageIds") Collection<String> messageIds);
 
-    default PageResponse<InboxResponse> findPage(String messageType, String status, LocalDate receivedDate, int page, int size) {
-        Page<MessageInbox> rows = search(Paging.blankToNull(messageType), Paging.blankToNull(status),
-                receivedDate == null ? null : receivedDate.atStartOfDay(),
-                receivedDate == null ? null : receivedDate.plusDays(1).atStartOfDay(), Paging.of(page, size));
+    default PageResponse<InboxResponse> findPage(String messageType, String status, int page, int size) {
+        Page<MessageInbox> rows = search(Paging.blankToNull(messageType), Paging.blankToNull(status), Paging.of(page, size));
         Map<String, Map<String, Integer>> counts = new HashMap<>();
         if (rows.hasContent()) {
             for (Object[] row : orderCountsByStatus(rows.getContent().stream().map(MessageInbox::messageId).toList())) {

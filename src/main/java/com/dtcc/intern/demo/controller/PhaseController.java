@@ -14,17 +14,14 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Manual, explicit-business-date phase triggers for development and testing. They call the same
- * services as the scheduler. Disable with fc.manual-endpoints.enabled=false (the controller is then
- * not registered at all). Every phase is idempotent and lock-protected, so a repeated POST is safe;
- * a phase whose prerequisites are missing answers 409 and changes nothing.
- */
-
-/**
- * Manual phase triggers: RECEIPT (milestone 1) and NAV (milestone 2). The EXECUTE, DAILY and ALL triggers arrive with
- * their services in later milestones. Disable with fc.manual-endpoints.enabled=false. Idempotent and lock-protected.
+ * Manual, explicit-business-date triggers for development and testing: RECEIPT and NAV. They call the same services as
+ * the scheduler (the scheduler itself needs no endpoint). Pricing/execution and daily-position triggers arrive with their
+ * services in later milestones. Disable with fc.manual-endpoints.enabled=false (the controller is then not registered).
+ * Every phase is idempotent, so a repeated POST is safe; a phase whose prerequisites are missing answers 409.
  */
 @RestController
 @RequestMapping("/api/phases")
@@ -47,14 +44,20 @@ public class PhaseController {
     }
 
     @PostMapping("/nav")
-    @Operation(summary = "Generate NAV for the date from the previous trading day's NAV; never overwrites a posted NAV")
+    @Operation(summary = "Generate NAV for the date from the previous trading day's NAV; never overwrites a posted NAV. "
+            + "bootstrap, fluctuation and seed are optional simulation/testing controls (defaults come from configuration)")
     public PhaseResult nav(@RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
                            @RequestParam(defaultValue = "false") boolean bootstrap,
                            @RequestParam(required = false) BigDecimal fluctuation,
                            @RequestParam(required = false) Long seed) {
-        if (bootstrap) {
-            navService.bootstrapPreviousDay(date);
+        PhaseResult bootstrapResult = bootstrap ? navService.bootstrapPreviousDay(date) : null;
+        PhaseResult result = navService.generateNav(date, fluctuation, seed);
+        if (bootstrapResult == null) {
+            return result;
         }
-        return navService.generateNav(date, fluctuation, seed);
+        List<String> messages = new ArrayList<>(result.messages());
+        messages.add(1, "Bootstrap: " + bootstrapResult.counts().get("created") + " created, "
+                + bootstrapResult.counts().get("alreadyExisting") + " already existing");
+        return new PhaseResult(result.phase(), result.businessDate(), result.status(), result.counts(), messages);
     }
 }

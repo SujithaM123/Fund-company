@@ -39,10 +39,14 @@ public class QueryService {
         this.outboxRepository = outboxRepository;
     }
 
-    public PageResponse<OrderResponse> orders(LocalDate date, String status, String orderType, String distAccId,
-                                              String securityId, String messageId, int page, int size) {
+    public PageResponse<OrderResponse> orders(LocalDate date, String status, int page, int size) {
         checkPaging(page, size);
-        return orderRepository.findPage(date, status, orderType, distAccId, securityId, messageId, page, size);
+        return orderRepository.findPage(date, status, page, size);
+    }
+
+    public OrderResponse order(String referenceId) {
+        return orderRepository.findOrderResponse(referenceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Order not found: " + referenceId));
     }
 
     public List<StatusHistoryResponse> history(String referenceId) {
@@ -50,19 +54,19 @@ public class QueryService {
         return historyRepository.findByReferenceId(referenceId).stream().map(StatusHistoryResponse::from).toList();
     }
 
-    public PageResponse<NavResponse> nav(LocalDate date, String securityId, int page, int size) {
-        checkPaging(page, size);
-        return navRepository.findPage(date, securityId, page, size).map(NavResponse::from);
+    /** All NAVs of the date (one per security), or only the given security's. Small by design, so not paged. */
+    public List<NavResponse> nav(LocalDate date, String securityId) {
+        return navRepository.findForDate(date, securityId).stream().map(NavResponse::from).toList();
     }
 
-    public PageResponse<InboxResponse> inbox(String messageType, String status, LocalDate receivedDate, int page, int size) {
+    public PageResponse<InboxResponse> inbox(String messageType, String status, int page, int size) {
         checkPaging(page, size);
-        return inboxRepository.findPage(messageType, status, receivedDate, page, size);
+        return inboxRepository.findPage(messageType, status, page, size);
     }
 
-    public PageResponse<OutboxResponse> outbox(String messageType, String deliveryStatus, LocalDate from, LocalDate to, int page, int size) {
+    public PageResponse<OutboxResponse> outbox(String messageType, String deliveryStatus, int page, int size) {
         checkPaging(page, size);
-        return outboxRepository.findPage(messageType, deliveryStatus, from, to, page, size).map(OutboxResponse::from);
+        return outboxRepository.findPage(messageType, deliveryStatus, page, size).map(OutboxResponse::from);
     }
 
     private InboundOrderMaster requireOrder(String referenceId) {

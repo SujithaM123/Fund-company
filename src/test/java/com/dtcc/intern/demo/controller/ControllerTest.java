@@ -1,9 +1,12 @@
 package com.dtcc.intern.demo.controller;
 
 import com.dtcc.intern.demo.dto.InboxResponse;
+import com.dtcc.intern.demo.dto.NavResponse;
+import com.dtcc.intern.demo.dto.OrderResponse;
 import com.dtcc.intern.demo.dto.PageResponse;
 import com.dtcc.intern.demo.dto.PhaseResult;
 import com.dtcc.intern.demo.exception.GlobalExceptionHandler;
+import com.dtcc.intern.demo.exception.PhaseBlockedException;
 import com.dtcc.intern.demo.exception.ResourceNotFoundException;
 import com.dtcc.intern.demo.service.NavService;
 import com.dtcc.intern.demo.service.QueryService;
@@ -85,9 +88,12 @@ class ControllerTest {
 
     @Test
     void nav_passesFluctuationSeedAndBootstrap() throws Exception {
+        when(nav.bootstrapPreviousDay(DATE)).thenReturn(new PhaseResult("NAV_BOOTSTRAP", DATE, "COMPLETED",
+                Map.of("created", 8, "alreadyExisting", 0), List.of("8 bootstrap NAV(s) created")));
         when(nav.generateNav(eq(DATE), any(), any())).thenReturn(result("NAV", "COMPLETED"));
         mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("bootstrap", "true")
-                .param("fluctuation", "0").param("seed", "42")).andExpect(status().isOk());
+                .param("fluctuation", "0").param("seed", "42")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.messages[1]").value("Bootstrap: 8 created, 0 already existing"));
         verify(nav).bootstrapPreviousDay(DATE);
         verify(nav).generateNav(DATE, new BigDecimal("0"), 42L);
     }
@@ -108,9 +114,31 @@ class ControllerTest {
 
     @Test
     void navQuery_bindsFiltersAndPaging() throws Exception {
-        when(query.nav(any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
-        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", "S1")).andExpect(status().isOk());
-        verify(query).nav(DATE, "S1", 0, 50);
+        when(query.nav(any(), any())).thenReturn(List.of(new NavResponse("S1", DATE, new BigDecimal("10.500000"))));
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", "S1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].securityId").value("S1")).andExpect(jsonPath("$[0].navDate").value("2026-12-17"))
+                .andExpect(jsonPath("$[0].navValue").value(10.5));
+        verify(query).nav(DATE, "S1");
+    }
+
+    @Test
+    void navQuery_withoutSecurity_returnsAllOfTheDate_andDateIsRequired() throws Exception {
+        when(query.nav(any(), any())).thenReturn(List.of());
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17")).andExpect(status().isOk());
+        verify(query).nav(DATE, null);
+        mvc.perform(get("/api/query/nav")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/query/nav").param("date", "17-12-2026")).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid value for parameter 'date'"));
+    }
+
+    @Test
+    void phaseBlocked_is409_butAnIllegalStateException_isATechnical500WithoutDetails() throws Exception {
+        when(receipt.processTradeDate(DATE)).thenThrow(new PhaseBlockedException("prerequisite missing"));
+        mvc.perform(post("/api/phases/receipt").param("date", "2026-12-17")).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("prerequisite missing"));
+        org.mockito.Mockito.doThrow(new IllegalStateException("Order disappeared mid-run: internal")).when(receipt).processTradeDate(DATE);
+        mvc.perform(post("/api/phases/receipt").param("date", "2026-12-17")).andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.message").value(Matchers.not(Matchers.containsString("disappeared"))));
     }
 
     @Test
@@ -125,26 +153,37 @@ class ControllerTest {
 
     @Test
     void orders_bindsFiltersAndPaging() throws Exception {
-        when(query.orders(any(), any(), any(), any(), any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 1, 20, 41));
-        mvc.perform(get("/api/query/orders").param("date", "2026-12-17").param("status", "CONFIRMED").param("orderType", "P01")
-                        .param("distAccId", "ACC1").param("securityId", "S1").param("messageId", "M1").param("page", "1").param("size", "20"))
+        when(query.orders(any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 1, 20, 41));
+        mvc.perform(get("/api/query/orders").param("date", "2026-12-17").param("status", "CONFIRMED").param("page", "1").param("size", "20"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.page").value(1)).andExpect(jsonPath("$.size").value(20))
                 .andExpect(jsonPath("$.totalElements").value(41)).andExpect(jsonPath("$.totalPages").value(3));
-        verify(query).orders(DATE, "CONFIRMED", "P01", "ACC1", "S1", "M1", 1, 20);
+        verify(query).orders(DATE, "CONFIRMED", 1, 20);
     }
 
     @Test
     void orders_defaultPaging_isPageZeroSizeFifty() throws Exception {
-        when(query.orders(any(), any(), any(), any(), any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
+        when(query.orders(any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
         mvc.perform(get("/api/query/orders")).andExpect(status().isOk());
-        verify(query).orders(null, null, null, null, null, null, 0, 50);
+        verify(query).orders(null, null, 0, 50);
     }
 
     @Test
     void invalidPaging_is400() throws Exception {
-        when(query.orders(any(), any(), any(), any(), any(), any(), anyInt(), anyInt())).thenThrow(new IllegalArgumentException("size too large"));
+        when(query.orders(any(), any(), anyInt(), anyInt())).thenThrow(new IllegalArgumentException("size too large"));
         mvc.perform(get("/api/query/orders").param("size", "500")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void orderByReferenceId_returnsTheOrder_and404WhenUnknown() throws Exception {
+        when(query.order("R1")).thenReturn(new OrderResponse("R1", "MSG001", "B1", "P01", "ACC0122", "US0000000010", DATE,
+                LocalDateTime.of(2026, 12, 17, 10, 0, 1), "WAITING_FOR_NAV", new BigDecimal("5000.0000"), "USD", null, null));
+        mvc.perform(get("/api/query/orders/R1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.referenceId").value("R1")).andExpect(jsonPath("$.status").value("WAITING_FOR_NAV"))
+                .andExpect(jsonPath("$.amount").value(5000.0)).andExpect(jsonPath("$.tradeDate").value("2026-12-17"));
+        when(query.order("NOPE")).thenThrow(new ResourceNotFoundException("Order not found: NOPE"));
+        mvc.perform(get("/api/query/orders/NOPE")).andExpect(status().isNotFound()).andExpect(jsonPath("$.status").value(404))
+                .andExpect(jsonPath("$.message").value("Order not found: NOPE"));
     }
 
     @Test
@@ -157,19 +196,18 @@ class ControllerTest {
     void inbox_bindsFiltersAndShowsOrderStatusCounts() throws Exception {
         InboxResponse message = new InboxResponse("MSG001", "ORDER_BATCH", LocalDateTime.of(2026, 12, 17, 10, 0), "PROCESSED",
                 Map.of("CONFIRMED", 5, "REJECTED", 1));
-        when(query.inbox("ORDER_BATCH", "PROCESSED", DATE, 0, 50)).thenReturn(PageResponse.of(List.of(message), 0, 50, 1));
-        mvc.perform(get("/api/query/inbox").param("messageType", "ORDER_BATCH").param("status", "PROCESSED").param("receivedDate", "2026-12-17"))
+        when(query.inbox("ORDER_BATCH", "PROCESSED", 0, 50)).thenReturn(PageResponse.of(List.of(message), 0, 50, 1));
+        mvc.perform(get("/api/query/inbox").param("messageType", "ORDER_BATCH").param("status", "PROCESSED"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.items[0].messageId").value("MSG001"))
                 .andExpect(jsonPath("$.items[0].orderStatusCounts.CONFIRMED").value(5));
     }
 
     @Test
-    void outbox_bindsFiltersAndDateRange() throws Exception {
-        when(query.outbox(any(), any(), any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
-        mvc.perform(get("/api/query/outbox").param("messageType", "ACK").param("deliveryStatus", "PENDING")
-                .param("createdFrom", "2026-12-17").param("createdTo", "2026-12-18")).andExpect(status().isOk());
-        verify(query).outbox("ACK", "PENDING", DATE, LocalDate.of(2026, 12, 18), 0, 50);
+    void outbox_bindsFilters() throws Exception {
+        when(query.outbox(any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
+        mvc.perform(get("/api/query/outbox").param("messageType", "ACK").param("deliveryStatus", "PENDING")).andExpect(status().isOk());
+        verify(query).outbox("ACK", "PENDING", 0, 50);
     }
 
     @Test

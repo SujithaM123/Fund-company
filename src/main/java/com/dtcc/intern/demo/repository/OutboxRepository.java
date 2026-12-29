@@ -11,7 +11,6 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 /**
@@ -43,18 +42,12 @@ public interface OutboxRepository extends JpaRepository<MessageOutbox, String> {
 
     @Query(value = "select o from MessageOutbox o where (:messageType is null or o.messageType = :messageType) "
             + "and (:deliveryStatus is null or o.deliveryStatus = :deliveryStatus) "
-            + "and (cast(:from as LocalDateTime) is null or o.createdAt >= :from) and (cast(:to as LocalDateTime) is null or o.createdAt < :to) "
             + "order by o.createdAt desc, o.outboxId",
             countQuery = "select count(o) from MessageOutbox o where (:messageType is null or o.messageType = :messageType) "
-                    + "and (:deliveryStatus is null or o.deliveryStatus = :deliveryStatus) "
-                    + "and (cast(:from as LocalDateTime) is null or o.createdAt >= :from) and (cast(:to as LocalDateTime) is null or o.createdAt < :to)")
-    Page<MessageOutbox> search(@Param("messageType") String messageType, @Param("deliveryStatus") String deliveryStatus,
-                               @Param("from") LocalDateTime from, @Param("to") LocalDateTime to, Pageable pageable);
+                    + "and (:deliveryStatus is null or o.deliveryStatus = :deliveryStatus)")
+    Page<MessageOutbox> search(@Param("messageType") String messageType, @Param("deliveryStatus") String deliveryStatus, Pageable pageable);
 
-    default PageResponse<MessageOutbox> findPage(String messageType, String deliveryStatus, LocalDate createdFrom, LocalDate createdTo,
-                                                 int page, int size) {
-        return Paging.toResponse(search(Paging.blankToNull(messageType), Paging.blankToNull(deliveryStatus),
-                createdFrom == null ? null : createdFrom.atStartOfDay(),
-                createdTo == null ? null : createdTo.plusDays(1).atStartOfDay(), Paging.of(page, size)), page, size);
+    default PageResponse<MessageOutbox> findPage(String messageType, String deliveryStatus, int page, int size) {
+        return Paging.toResponse(search(Paging.blankToNull(messageType), Paging.blankToNull(deliveryStatus), Paging.of(page, size)), page, size);
     }
 }

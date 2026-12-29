@@ -73,19 +73,30 @@ java -jar target/fc-backend.jar
 
 Swagger UI: `http://localhost:8080/swagger-ui/index.html`
 
-## Endpoints in this milestone
+## Endpoints
 
-- `POST /api/phases/receipt?date=yyyy-MM-dd`: receipt-validate every `RECEIVED` order of the trade date.
-- `POST /api/phases/nav?date=yyyy-MM-dd[&bootstrap=true][&fluctuation=0.10][&seed=n]`: generate one NAV per active security
-  from the previous trading day's NAV (weekdays only). A posted NAV is never overwritten, a security without a previous
-  NAV is skipped and reported, and reruns are idempotent. `bootstrap=true` first creates the previous day's demo NAV
-  from `fc.nav.bootstrap.*`; it never overwrites an existing NAV.
-- `GET /api/query/nav?date=&securityId=&page=&size=`: stored NAV values (read-only, paged).
-- `GET /api/query/orders`, `GET /api/query/orders/{referenceId}/history`, `GET /api/query/inbox`, `GET /api/query/outbox`
-  (read-only, paged, filterable).
+Manual testing triggers (registered while `fc.manual-endpoints.enabled=true`; the 4 PM scheduler needs no endpoint):
 
-Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404. Generating NAV does
-not change any order: pricing and execution of `WAITING_FOR_NAV` orders arrive with the execution milestone.
+| Endpoint | Required | Optional | Result |
+|---|---|---|---|
+| `POST /api/phases/receipt` | `date` | - | `PhaseResult`: receipt-validate every `RECEIVED` order of the trade date |
+| `POST /api/phases/nav` | `date` | `bootstrap`, `fluctuation`, `seed` (simulation/testing controls; defaults come from configuration) | `PhaseResult`: one NAV per active security from the previous trading day's NAV; never overwrites; `bootstrap=true` first creates the previous day's demo NAV from `fc.nav.bootstrap.*` and reports its counts in `messages` |
+
+Read-only queries (paging defaults: `page=0`, `size=50`, size 1-200):
+
+| Endpoint | Required | Optional | Result |
+|---|---|---|---|
+| `GET /api/query/orders` | - | `date`, `status`, `page`, `size` | `PageResponse<OrderResponse>` |
+| `GET /api/query/orders/{referenceId}` | `referenceId` | - | `OrderResponse` (all order details), 404 if unknown |
+| `GET /api/query/orders/{referenceId}/history` | `referenceId` | - | list of status changes, 404 if the order is unknown |
+| `GET /api/query/nav` | `date` | `securityId` | list of `{securityId, navDate, navValue}`; all securities of the date when `securityId` is omitted; not paged |
+| `GET /api/query/inbox` | - | `messageType`, `status`, `page`, `size` | `PageResponse<InboxResponse>` |
+| `GET /api/query/outbox` | - | `messageType`, `deliveryStatus`, `page`, `size` | `PageResponse<OutboxResponse>` |
+
+Status codes: 200 success, 400 invalid input, 404 record not found, 409 processing conflict or incomplete prerequisite
+(`PhaseBlockedException`), 500 unexpected technical failure (logged internally; the response carries a safe, generic
+message). Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404. Generating NAV
+does not change any order: pricing and execution of `WAITING_FOR_NAV` orders arrive with the execution milestone.
 
 ## Scheduled NAV generation
 
@@ -101,14 +112,15 @@ and logged. A failed run is logged and can be repeated safely, by the next sched
 Against a database prepared with the seed:
 
 1. `POST /api/phases/receipt?date=2026-12-17` -> `validated: 6`, `rejected: 0`.
-2. `GET /api/query/orders?date=2026-12-17&status=WAITING_FOR_NAV` -> 6 orders.
+2. `GET /api/query/orders?date=2026-12-17&status=WAITING_FOR_NAV` -> 6 orders. `GET /api/query/orders/20261221000000006` -> that one order (`E01`, destination `US0000000028`, 30 shares).
 3. `GET /api/query/orders/20261221000000006/history` -> `RECEIVED`, `VALIDATED`, `WAITING_FOR_NAV`.
 4. `GET /api/query/outbox?messageType=ACK` -> 6 rows, all `PENDING`.
 5. `GET /api/query/inbox?messageType=ORDER_BATCH` -> `MSG001` `PROCESSED`, `orderStatusCounts.WAITING_FOR_NAV = 6`.
 6. Repeat step 1 -> `validated: 0` (idempotent).
 
-7. `POST /api/phases/nav?date=2026-12-17&bootstrap=true&seed=42` -> `generated: 8` (bootstrap creates 2026-12-16 first).
-8. `GET /api/query/nav?date=2026-12-17` -> 8 rows. Repeat step 7 -> `generated: 0`, `alreadyExisting: 8` (no overwrite).
+7. `POST /api/phases/nav?date=2026-12-17` (no NAV history yet) -> `generated: 0`, `skippedMissingPreviousNav: 8`; nothing is bootstrapped automatically.
+8. `POST /api/phases/nav?date=2026-12-17&bootstrap=true&seed=42` -> `generated: 8`, `messages[1]` = `Bootstrap: 8 created, 0 already existing`.
+9. `GET /api/query/nav?date=2026-12-17` -> 8 rows; add `&securityId=US0000000028` -> 1 row. Repeat step 8 without bootstrap -> `generated: 0`, `alreadyExisting: 8` (no overwrite).
 
 Step 1 changes rows. To repeat the demonstration, reset the six orders to `RECEIVED` and delete their history and outbox
 rows in a disposable database.

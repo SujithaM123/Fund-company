@@ -73,30 +73,26 @@ public interface InboundOrderRepository extends JpaRepository<InboundOrderMaster
     @Query("update InboundOrderMaster m set m.status = :status where m.referenceId = :referenceId")
     void updateStatus(@Param("referenceId") String referenceId, @Param("status") String status);
 
-    @Query(value = "select new com.dtcc.intern.demo.dto.OrderResponse(m.referenceId, m.messageId, m.batchId, m.orderTypeCode, "
+    String ORDER_RESPONSE = "select new com.dtcc.intern.demo.dto.OrderResponse(m.referenceId, m.messageId, m.batchId, m.orderTypeCode, "
             + "m.distAccId, m.securityId, m.tradeDate, m.receivedAt, m.status, a.amount, a.currencyCode, "
             + "coalesce(s.shares, e.shares), e.destinationSecurityId) "
             + "from InboundOrderMaster m "
             + "left join InboundOrderAmountChild a on a.referenceId = m.referenceId "
             + "left join InboundOrderSharesChild s on s.referenceId = m.referenceId "
-            + "left join InboundOrderExchangeChild e on e.referenceId = m.referenceId "
+            + "left join InboundOrderExchangeChild e on e.referenceId = m.referenceId ";
+
+    @Query(value = ORDER_RESPONSE
             + "where (cast(:tradeDate as LocalDate) is null or m.tradeDate = :tradeDate) and (:status is null or m.status = :status) "
-            + "and (:orderType is null or m.orderTypeCode = :orderType) and (:distAccId is null or m.distAccId = :distAccId) "
-            + "and (:securityId is null or m.securityId = :securityId) and (:messageId is null or m.messageId = :messageId) "
             + "order by m.tradeDate, m.receivedAt, m.referenceId",
             countQuery = "select count(m) from InboundOrderMaster m "
-                    + "where (cast(:tradeDate as LocalDate) is null or m.tradeDate = :tradeDate) and (:status is null or m.status = :status) "
-                    + "and (:orderType is null or m.orderTypeCode = :orderType) and (:distAccId is null or m.distAccId = :distAccId) "
-                    + "and (:securityId is null or m.securityId = :securityId) and (:messageId is null or m.messageId = :messageId)")
-    Page<OrderResponse> searchOrders(@Param("tradeDate") LocalDate tradeDate, @Param("status") String status,
-                                     @Param("orderType") String orderType, @Param("distAccId") String distAccId,
-                                     @Param("securityId") String securityId, @Param("messageId") String messageId,
-                                     Pageable pageable);
+                    + "where (cast(:tradeDate as LocalDate) is null or m.tradeDate = :tradeDate) and (:status is null or m.status = :status)")
+    Page<OrderResponse> searchOrders(@Param("tradeDate") LocalDate tradeDate, @Param("status") String status, Pageable pageable);
 
-    default PageResponse<OrderResponse> findPage(LocalDate tradeDate, String status, String orderType, String distAccId,
-                                                 String securityId, String messageId, int page, int size) {
-        return Paging.toResponse(searchOrders(tradeDate, Paging.blankToNull(status), Paging.blankToNull(orderType),
-                Paging.blankToNull(distAccId), Paging.blankToNull(securityId), Paging.blankToNull(messageId),
-                Paging.of(page, size)), page, size);
+    default PageResponse<OrderResponse> findPage(LocalDate tradeDate, String status, int page, int size) {
+        return Paging.toResponse(searchOrders(tradeDate, Paging.blankToNull(status), Paging.of(page, size)), page, size);
     }
+
+    /** One order with its typed child flattened; empty when the reference does not exist. */
+    @Query(ORDER_RESPONSE + "where m.referenceId = :referenceId")
+    Optional<OrderResponse> findOrderResponse(@Param("referenceId") String referenceId);
 }

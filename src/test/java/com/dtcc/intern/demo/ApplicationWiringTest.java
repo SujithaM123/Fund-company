@@ -50,7 +50,7 @@ class ApplicationWiringTest {
     @Test
     void openApiDocumentListsEveryRequiredEndpoint() throws Exception {
         String api = mvc.perform(get("/v3/api-docs")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-        for (String path : new String[]{"/api/phases/receipt", "/api/phases/nav", "/api/query/orders",
+        for (String path : new String[]{"/api/phases/receipt", "/api/phases/nav", "/api/query/orders", "/api/query/orders/{referenceId}",
                 "/api/query/orders/{referenceId}/history", "/api/query/nav", "/api/query/inbox", "/api/query/outbox"}) {
             assertThat(api).as(path).contains("\"" + path + "\"");
         }
