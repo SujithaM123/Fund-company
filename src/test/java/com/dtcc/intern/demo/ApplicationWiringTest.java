@@ -39,11 +39,11 @@ class ApplicationWiringTest {
     private MockMvc mvc;
 
     @Test
-    void contextStarts_withRulesAndControllers_andNoScheduler() {
+    void contextStarts_withRulesAndControllers_andSchedulerDisabledByDefault() {
         assertThat(context.getBean(RuleEngineService.class)).isNotNull();
         assertThat(context.getBean(PhaseController.class)).isNotNull();
         assertThat(context.getBean(QueryController.class)).isNotNull();
-        assertThat(context.containsBean("navScheduler")).as("no scheduler exists in milestone 1").isFalse();
+        assertThat(context.containsBean("navScheduler")).as("scheduler is disabled by default").isFalse();
         assertThat(context.getEnvironment().getProperty("fc.scheduler.enabled")).isEqualTo("false");
     }
 

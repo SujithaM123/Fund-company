@@ -1,4 +1,4 @@
-# Fund Company Backend - Milestone 2: receipt-stage order processing and NAV simulation
+# Fund Company Backend - Milestone 3: receipt-stage order processing, NAV simulation and scheduled NAV
 
 Spring Boot backend for the Fund Company side of FundLink, built incrementally. **This branch (`milestone-1`) contains
 only the first milestone**; the project structure is complete, and files for later milestones contain just their
@@ -59,7 +59,9 @@ stored in `trade_date`, never derived from the reference).
 | `fc.manual-endpoints.enabled` | property, default `true`: registers `POST /api/phases/receipt` and `POST /api/phases/nav` |
 | `fc.nav.fluctuation` | property, default `0.10`: NAV = previous trading day NAV x (1 + f), f random in [-0.10, +0.10] |
 | `fc.nav.bootstrap.prices.<securityId>` / `default-price` | property: initial NAV used only by the explicit bootstrap, by security id |
-| `fc.scheduler.enabled` | property, `false`; no scheduler exists yet |
+| `fc.scheduler.enabled` | property, default `false`: enables the automatic NAV scheduler |
+| `fc.scheduler.cron` | property, default `0 0 16 * * MON-FRI` (4 PM on weekdays) |
+| `fc.scheduler.zone` | property, default `America/New_York`: zone of the cron and of the business date |
 
 ## Build and run
 
@@ -84,6 +86,15 @@ Swagger UI: `http://localhost:8080/swagger-ui/index.html`
 
 Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404. Generating NAV does
 not change any order: pricing and execution of `WAITING_FOR_NAV` orders arrive with the execution milestone.
+
+## Scheduled NAV generation
+
+With `fc.scheduler.enabled=true`, `NavScheduler` calls `NavService.generateNav` for today's date (in `fc.scheduler.zone`) at
+`fc.scheduler.cron`. It only generates NAV: nothing is priced, confirmed or executed, and daily positions are not created.
+It uses the same logic as the manual endpoint (previous trading day NAV x (1 + random change within +/-`fc.nav.fluctuation`)),
+never overwrites a posted NAV, and never bootstraps missing history: a security with no previous trading day NAV is skipped
+and logged. A failed run is logged and can be repeated safely, by the next scheduled run or manually with
+`POST /api/phases/nav`, which stays available for testing. The scheduler is off by default.
 
 ## Swagger verification
 
