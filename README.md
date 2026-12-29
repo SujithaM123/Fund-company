@@ -1,4 +1,4 @@
-# Fund Company Backend - Milestone 1: receipt-stage order processing
+# Fund Company Backend - Milestone 2: receipt-stage order processing and NAV simulation
 
 Spring Boot backend for the Fund Company side of FundLink, built incrementally. **This branch (`milestone-1`) contains
 only the first milestone**; the project structure is complete, and files for later milestones contain just their
@@ -56,8 +56,10 @@ stored in `trade_date`, never derived from the reference).
 | `FC_DB_URL` | JDBC URL, e.g. `jdbc:postgresql://localhost:5432/<database>` |
 | `FC_DB_USER` | database user |
 | `FC_DB_PASSWORD` | database password |
-| `fc.manual-endpoints.enabled` | property, default `true`: registers `POST /api/phases/receipt` |
-| `fc.scheduler.enabled` | property, `false`; no scheduler exists in this milestone |
+| `fc.manual-endpoints.enabled` | property, default `true`: registers `POST /api/phases/receipt` and `POST /api/phases/nav` |
+| `fc.nav.fluctuation` | property, default `0.10`: NAV = previous trading day NAV x (1 + f), f random in [-0.10, +0.10] |
+| `fc.nav.bootstrap.prices.<securityId>` / `default-price` | property: initial NAV used only by the explicit bootstrap, by security id |
+| `fc.scheduler.enabled` | property, `false`; no scheduler exists yet |
 
 ## Build and run
 
@@ -72,10 +74,16 @@ Swagger UI: `http://localhost:8080/swagger-ui/index.html`
 ## Endpoints in this milestone
 
 - `POST /api/phases/receipt?date=yyyy-MM-dd`: receipt-validate every `RECEIVED` order of the trade date.
+- `POST /api/phases/nav?date=yyyy-MM-dd[&bootstrap=true][&fluctuation=0.10][&seed=n]`: generate one NAV per active security
+  from the previous trading day's NAV (weekdays only). A posted NAV is never overwritten, a security without a previous
+  NAV is skipped and reported, and reruns are idempotent. `bootstrap=true` first creates the previous day's demo NAV
+  from `fc.nav.bootstrap.*`; it never overwrites an existing NAV.
+- `GET /api/query/nav?date=&securityId=&page=&size=`: stored NAV values (read-only, paged).
 - `GET /api/query/orders`, `GET /api/query/orders/{referenceId}/history`, `GET /api/query/inbox`, `GET /api/query/outbox`
   (read-only, paged, filterable).
 
-Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404.
+Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404. Generating NAV does
+not change any order: pricing and execution of `WAITING_FOR_NAV` orders arrive with the execution milestone.
 
 ## Swagger verification
 
@@ -87,6 +95,9 @@ Against a database prepared with the seed:
 4. `GET /api/query/outbox?messageType=ACK` -> 6 rows, all `PENDING`.
 5. `GET /api/query/inbox?messageType=ORDER_BATCH` -> `MSG001` `PROCESSED`, `orderStatusCounts.WAITING_FOR_NAV = 6`.
 6. Repeat step 1 -> `validated: 0` (idempotent).
+
+7. `POST /api/phases/nav?date=2026-12-17&bootstrap=true&seed=42` -> `generated: 8` (bootstrap creates 2026-12-16 first).
+8. `GET /api/query/nav?date=2026-12-17` -> 8 rows. Repeat step 7 -> `generated: 0`, `alreadyExisting: 8` (no overwrite).
 
 Step 1 changes rows. To repeat the demonstration, reset the six orders to `RECEIVED` and delete their history and outbox
 rows in a disposable database.

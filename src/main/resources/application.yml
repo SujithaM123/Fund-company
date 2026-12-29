@@ -22,7 +22,15 @@ spring:
 
 fc:
   manual-endpoints:
-    enabled: true                     # POST /api/phases/receipt (development/testing only)
+    enabled: true                     # POST /api/phases/receipt and /api/phases/nav (development/testing only)
+  nav:
+    fluctuation: 0.10                 # simulated daily NAV change range, +/-10%
+    bootstrap:                        # explicit NAV bootstrap only (POST /api/phases/nav?bootstrap=true); demo values, not real prices
+      default-price: 10               # for any active security not listed below
+      prices:                         # initial NAV by security id (final seed ISINs); never depends on row order
+        US0000000010: 10
+        US0000000028: 20
+        US0000000036: 25
   scheduler:
     enabled: false                    # no scheduler exists in milestone 1; keep false
 

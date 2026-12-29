@@ -1,6 +1,7 @@
 package com.dtcc.intern.demo.service;
 
 import com.dtcc.intern.demo.dto.InboxResponse;
+import com.dtcc.intern.demo.dto.NavResponse;
 import com.dtcc.intern.demo.dto.OrderResponse;
 import com.dtcc.intern.demo.dto.OutboxResponse;
 import com.dtcc.intern.demo.dto.PageResponse;
@@ -9,6 +10,7 @@ import com.dtcc.intern.demo.entity.InboundOrderMaster;
 import com.dtcc.intern.demo.exception.ResourceNotFoundException;
 import com.dtcc.intern.demo.repository.InboundOrderRepository;
 import com.dtcc.intern.demo.repository.MessageInboxRepository;
+import com.dtcc.intern.demo.repository.NavRepository;
 import com.dtcc.intern.demo.repository.OrderStatusHistoryRepository;
 import com.dtcc.intern.demo.repository.OutboxRepository;
 import org.springframework.stereotype.Service;
@@ -24,13 +26,15 @@ public class QueryService {
 
     private final InboundOrderRepository orderRepository;
     private final OrderStatusHistoryRepository historyRepository;
+    private final NavRepository navRepository;
     private final MessageInboxRepository inboxRepository;
     private final OutboxRepository outboxRepository;
 
     public QueryService(InboundOrderRepository orderRepository, OrderStatusHistoryRepository historyRepository,
-                        MessageInboxRepository inboxRepository, OutboxRepository outboxRepository) {
+                        NavRepository navRepository, MessageInboxRepository inboxRepository, OutboxRepository outboxRepository) {
         this.orderRepository = orderRepository;
         this.historyRepository = historyRepository;
+        this.navRepository = navRepository;
         this.inboxRepository = inboxRepository;
         this.outboxRepository = outboxRepository;
     }
@@ -44,6 +48,11 @@ public class QueryService {
     public List<StatusHistoryResponse> history(String referenceId) {
         requireOrder(referenceId);
         return historyRepository.findByReferenceId(referenceId).stream().map(StatusHistoryResponse::from).toList();
+    }
+
+    public PageResponse<NavResponse> nav(LocalDate date, String securityId, int page, int size) {
+        checkPaging(page, size);
+        return navRepository.findPage(date, securityId, page, size).map(NavResponse::from);
     }
 
     public PageResponse<InboxResponse> inbox(String messageType, String status, LocalDate receivedDate, int page, int size) {

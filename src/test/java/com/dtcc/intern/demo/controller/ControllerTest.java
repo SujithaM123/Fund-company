@@ -5,6 +5,7 @@ import com.dtcc.intern.demo.dto.PageResponse;
 import com.dtcc.intern.demo.dto.PhaseResult;
 import com.dtcc.intern.demo.exception.GlobalExceptionHandler;
 import com.dtcc.intern.demo.exception.ResourceNotFoundException;
+import com.dtcc.intern.demo.service.NavService;
 import com.dtcc.intern.demo.service.QueryService;
 import com.dtcc.intern.demo.service.ReceiptProcessingService;
 import org.hamcrest.Matchers;
@@ -14,6 +15,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -24,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -37,15 +40,17 @@ class ControllerTest {
     private static final LocalDate DATE = LocalDate.of(2026, 12, 17);
 
     private ReceiptProcessingService receipt;
+    private NavService nav;
     private QueryService query;
     private MockMvc mvc;
 
     @BeforeEach
     void setUp() {
         receipt = mock(ReceiptProcessingService.class);
+        nav = mock(NavService.class);
         query = mock(QueryService.class);
         mvc = MockMvcBuilders.standaloneSetup(
-                        new PhaseController(receipt),
+                        new PhaseController(receipt, nav),
                         new QueryController(query))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
@@ -76,6 +81,36 @@ class ControllerTest {
         mvc.perform(post("/api/phases/receipt")).andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
         mvc.perform(post("/api/phases/receipt").param("date", "17-12-2026")).andExpect(status().isBadRequest());
         mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(status().isNotFound());   // later milestone
+    }
+
+    @Test
+    void nav_passesFluctuationSeedAndBootstrap() throws Exception {
+        when(nav.generateNav(eq(DATE), any(), any())).thenReturn(result("NAV", "COMPLETED"));
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("bootstrap", "true")
+                .param("fluctuation", "0").param("seed", "42")).andExpect(status().isOk());
+        verify(nav).bootstrapPreviousDay(DATE);
+        verify(nav).generateNav(DATE, new BigDecimal("0"), 42L);
+    }
+
+    @Test
+    void nav_withoutBootstrap_doesNotBootstrap() throws Exception {
+        when(nav.generateNav(eq(DATE), any(), any())).thenReturn(result("NAV", "COMPLETED"));
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17")).andExpect(status().isOk());
+        verify(nav, never()).bootstrapPreviousDay(any());
+    }
+
+    @Test
+    void weekendNav_is400() throws Exception {
+        when(nav.generateNav(any(), any(), any())).thenThrow(new IllegalArgumentException("2026-12-19 is not a trading day"));
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-19"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.message").value("2026-12-19 is not a trading day"));
+    }
+
+    @Test
+    void navQuery_bindsFiltersAndPaging() throws Exception {
+        when(query.nav(any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", "S1")).andExpect(status().isOk());
+        verify(query).nav(DATE, "S1", 0, 50);
     }
 
     @Test
@@ -139,7 +174,7 @@ class ControllerTest {
 
     @Test
     void queryEndpoints_areReadOnly() throws Exception {
-        for (String path : List.of("/api/query/orders", "/api/query/inbox", "/api/query/outbox")) {
+        for (String path : List.of("/api/query/orders", "/api/query/inbox", "/api/query/outbox", "/api/query/nav")) {
             mvc.perform(post(path)).andExpect(status().isMethodNotAllowed());
         }
     }
@@ -150,7 +185,7 @@ class ControllerTest {
     void manualEndpointsAreRegisteredByDefault_andCanBeDisabled() {
         ApplicationContextRunner runner = new ApplicationContextRunner()
                 .withUserConfiguration(PhaseController.class)
-                .withBean(ReceiptProcessingService.class, () -> receipt);
+                .withBean(ReceiptProcessingService.class, () -> receipt).withBean(NavService.class, () -> nav);
 
         runner.run(context -> assertThat(context).hasSingleBean(PhaseController.class));
         runner.withPropertyValues("fc.manual-endpoints.enabled=false")

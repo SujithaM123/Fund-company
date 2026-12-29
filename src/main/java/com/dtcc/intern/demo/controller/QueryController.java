@@ -1,6 +1,7 @@
 package com.dtcc.intern.demo.controller;
 
 import com.dtcc.intern.demo.dto.InboxResponse;
+import com.dtcc.intern.demo.dto.NavResponse;
 import com.dtcc.intern.demo.dto.OrderResponse;
 import com.dtcc.intern.demo.dto.OutboxResponse;
 import com.dtcc.intern.demo.dto.PageResponse;
@@ -49,6 +50,15 @@ public class QueryController {
     @Operation(summary = "Status history of one order (404 if the order does not exist)")
     public List<StatusHistoryResponse> history(@PathVariable String referenceId) {
         return queryService.history(referenceId);
+    }
+
+    @GetMapping("/nav")
+    @Operation(summary = "Stored NAV values, filterable by date and security")
+    public PageResponse<NavResponse> nav(@RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate date,
+                                         @RequestParam(required = false) String securityId,
+                                         @RequestParam(defaultValue = "0") int page,
+                                         @RequestParam(defaultValue = "50") int size) {
+        return queryService.nav(date, securityId, page, size);
     }
 
     @GetMapping("/inbox")

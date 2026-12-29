@@ -114,7 +114,7 @@ class SchemaMetadataTest {
             }
         }
         assertThat(problems).as("entity/database mismatches").isEmpty();
-        assertThat(mappedTables).as("entities mapped in milestone 1").hasSize(10);
+        assertThat(mappedTables).as("entities mapped in milestone 2").hasSize(11);
         assertThat(checkedColumns).isGreaterThan(35);
     }
 
