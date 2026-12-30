@@ -23,7 +23,7 @@ Milestone 4 (this milestone) - pricing, final post-NAV validation and atomic exe
 * A business failure (for example insufficient holdings) stores `REJECTED`, history and a rejection outbox record and
   changes no holding. A missing NAV is never a rejection: the order stays `WAITING_FOR_NAV`. A technical failure rolls
   the whole order back (both exchange legs) and leaves it `WAITING_FOR_NAV`, so it can be retried.
-* `POST /api/phases/execute?date=...` triggers execution manually. The scheduler still only generates NAV.
+* `POST /api/phases/execute?date=...` triggers execution manually (recovery and testing); the 4 PM scheduler runs the same execution right after NAV generation.
 
 Initial NAV values are managed with SQL (there is no NAV bootstrap and no NAV trigger endpoint any more).
 Not implemented yet: daily positions, reconciliation, ActiveMQ, webhooks. Every outgoing message is stored in the outbox
@@ -86,7 +86,7 @@ stored in `trade_date`, never derived from the reference).
 | `FC_DB_PASSWORD` | database password |
 | `fc.manual-endpoints.enabled` | property, default `true`: registers `POST /api/phases/receipt` and `POST /api/phases/execute` |
 | `fc.nav.fluctuation` | property, default `0.10`: NAV = previous trading day NAV x (1 + f), f random in [-0.10, +0.10] |
-| `fc.scheduler.enabled` | property, default `false`: enables the automatic NAV scheduler |
+| `fc.scheduler.enabled` | property, default `false`: enables the automatic NAV-then-execution scheduler |
 | `fc.scheduler.cron` | property, default `0 0 16 * * MON-FRI` (4 PM on weekdays) |
 | `fc.scheduler.zone` | property, default `America/New_York`: zone of the cron and of the business date |
 
@@ -117,6 +117,8 @@ Read-only queries (paging defaults: `page=0`, `size=50`, size 1-200):
 | `GET /api/query/orders/{referenceId}` | `referenceId` | - | `OrderResponse` (all order details), 404 if unknown |
 | `GET /api/query/orders/{referenceId}/history` | `referenceId` | - | list of status changes, 404 if the order is unknown |
 | `GET /api/query/nav` | `date` | `securityId` | list of `{securityId, navDate, navValue}`; all securities of the date when `securityId` is omitted; not paged |
+| `GET /api/query/confirmed-orders` | - | `date` (trade date), `referenceId`, `page`, `size` | `PageResponse<ConfirmationResponse>`: nav, units, amount and, for exchanges, `destinationSecurityId`, `destinationNav`, `destinationUnits` |
+| `GET /api/query/positions` | - | `distAccId`, `securityId`, `page`, `size` | `PageResponse<PositionResponse>`: current holdings |
 | `GET /api/query/inbox` | - | `messageType`, `status`, `page`, `size` | `PageResponse<InboxResponse>` |
 | `GET /api/query/outbox` | - | `messageType`, `deliveryStatus`, `page`, `size` | `PageResponse<OutboxResponse>` |
 
@@ -125,14 +127,19 @@ Status codes: 200 success, 400 invalid input, 404 record not found, 409 processi
 message). Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404. Generating NAV
 does not change any order; orders are priced and executed only by `POST /api/phases/execute`.
 
-## Scheduled NAV generation
+## Scheduled NAV generation and execution
 
-With `fc.scheduler.enabled=true`, `NavScheduler` calls `NavService.generateNav` for today's date (in `fc.scheduler.zone`) at
-`fc.scheduler.cron`. It only generates NAV: nothing is priced, confirmed or executed, and daily positions are not created
-(execution is triggered with `POST /api/phases/execute` for now). NAV = previous trading day NAV x (1 + random change within
-+/-`fc.nav.fluctuation`); it never overwrites a posted NAV and never creates missing history: a security with no previous
-trading day NAV is skipped and logged. **Load the initial NAV rows with SQL** (see `MILESTONE-4-CHECKLIST.md`). A failed run
-is logged and can be repeated safely by the next scheduled run. The scheduler is off by default.
+With `fc.scheduler.enabled=true`, `NavScheduler` runs at `fc.scheduler.cron` for today's date (in `fc.scheduler.zone`):
+1. `NavService.generateNav` posts the day's NAV. NAV = previous trading day NAV x (1 + random change within
+   +/-`fc.nav.fluctuation`); it never overwrites a posted NAV and never creates missing history: a security with no previous
+   trading day NAV is skipped and logged. **Load the initial NAV rows with SQL** (see `MILESTONE-4-CHECKLIST.md`).
+2. Only after step 1 has returned, `ExecutionService.executeTradeDate` prices and confirms the day's `WAITING_FOR_NAV` orders
+   (the same code as `POST /api/phases/execute`: final Drools validation, atomic position update, missing NAV leaves the order
+   `WAITING_FOR_NAV`, business rejection, rollback, duplicate-execution protection). If step 1 fails (non-trading day,
+   database down) step 2 is skipped.
+
+Receipt validation stays a manual step. A failed or blocked run is logged and repeated safely by the next run or by
+`POST /api/phases/execute`. Daily positions are not created. The scheduler is off by default.
 
 ## Swagger verification
 

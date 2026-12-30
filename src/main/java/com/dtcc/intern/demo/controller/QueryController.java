@@ -1,10 +1,12 @@
 package com.dtcc.intern.demo.controller;
 
+import com.dtcc.intern.demo.dto.ConfirmationResponse;
 import com.dtcc.intern.demo.dto.InboxResponse;
 import com.dtcc.intern.demo.dto.NavResponse;
 import com.dtcc.intern.demo.dto.OrderResponse;
 import com.dtcc.intern.demo.dto.OutboxResponse;
 import com.dtcc.intern.demo.dto.PageResponse;
+import com.dtcc.intern.demo.dto.PositionResponse;
 import com.dtcc.intern.demo.dto.StatusHistoryResponse;
 import com.dtcc.intern.demo.service.QueryService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -52,6 +54,24 @@ public class QueryController {
     @Operation(summary = "Status history of one order (404 if the order does not exist)")
     public List<StatusHistoryResponse> history(@PathVariable String referenceId) {
         return queryService.history(referenceId);
+    }
+
+    @GetMapping("/confirmed-orders")
+    @Operation(summary = "Confirmed orders with NAV, units, amount and (for exchanges) destination security, NAV and units; optional trade date and referenceId, paginated")
+    public PageResponse<ConfirmationResponse> confirmedOrders(@RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate date,
+                                                              @RequestParam(required = false) String referenceId,
+                                                              @RequestParam(defaultValue = "0") int page,
+                                                              @RequestParam(defaultValue = "50") int size) {
+        return queryService.confirmedOrders(date, referenceId, page, size);
+    }
+
+    @GetMapping("/positions")
+    @Operation(summary = "Current holdings per account and security; optional distAccId and securityId, paginated")
+    public PageResponse<PositionResponse> positions(@RequestParam(required = false) String distAccId,
+                                                    @RequestParam(required = false) String securityId,
+                                                    @RequestParam(defaultValue = "0") int page,
+                                                    @RequestParam(defaultValue = "50") int size) {
+        return queryService.positions(distAccId, securityId, page, size);
     }
 
     @GetMapping("/nav")

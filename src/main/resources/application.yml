@@ -26,7 +26,7 @@ fc:
   nav:
     fluctuation: 0.10                 # simulated daily NAV change range, +/-10%
   scheduler:
-    enabled: false                    # automatic NAV generation (milestone 3); off by default
+    enabled: false                    # automatic NAV generation, then order execution; off by default
     cron: "0 0 16 * * MON-FRI"         # 4 PM on weekdays
     zone: America/New_York            # time zone of the cron and of the business date
 

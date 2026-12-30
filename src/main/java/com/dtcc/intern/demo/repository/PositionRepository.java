@@ -1,7 +1,10 @@
 package com.dtcc.intern.demo.repository;
 
+import com.dtcc.intern.demo.dto.PageResponse;
 import com.dtcc.intern.demo.entity.PositionMaster;
 import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
@@ -59,5 +62,15 @@ public interface PositionRepository extends JpaRepository<PositionMaster, String
             return;
         }
         creditOrCreate(Ids.newId("POS"), distAccId, securityId, delta, now);
+    }
+
+    @Query(value = "select p from PositionMaster p where (:distAccId is null or p.distAccId = :distAccId) "
+            + "and (:securityId is null or p.securityId = :securityId) order by p.distAccId, p.securityId",
+            countQuery = "select count(p) from PositionMaster p where (:distAccId is null or p.distAccId = :distAccId) "
+                    + "and (:securityId is null or p.securityId = :securityId)")
+    Page<PositionMaster> search(@Param("distAccId") String distAccId, @Param("securityId") String securityId, Pageable pageable);
+
+    default PageResponse<PositionMaster> findPage(String distAccId, String securityId, int page, int size) {
+        return Paging.toResponse(search(Paging.blankToNull(distAccId), Paging.blankToNull(securityId), Paging.of(page, size)), page, size);
     }
 }

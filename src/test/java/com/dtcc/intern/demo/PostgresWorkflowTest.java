@@ -506,7 +506,7 @@ class PostgresWorkflowTest {
     }
 
     private NavScheduler schedulerAt(String utcInstant) {
-        return new NavScheduler(navService, Clock.fixed(Instant.parse(utcInstant), ZoneOffset.UTC), "America/New_York");
+        return new NavScheduler(navService, execution, Clock.fixed(Instant.parse(utcInstant), ZoneOffset.UTC), "America/New_York");
     }
 
     @Test
@@ -540,7 +540,7 @@ class PostgresWorkflowTest {
         assertThat(jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE))
                 .containsExactlyElementsOf(first);
         assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl")).isEqualTo(2 * SECURITIES);
-        assertThat(count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status <> 'RECEIVED'")).as("the scheduler only generates NAV").isZero();
+        assertThat(count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status <> 'RECEIVED'")).as("no orders were received, so the scheduler had nothing to execute").isZero();
     }
 
     @Test
@@ -748,8 +748,8 @@ class PostgresWorkflowTest {
         assertThat(count("SELECT COUNT(*) FROM FC_order_status_history_tbl WHERE reference_id=? AND status IN ('PRICED','CONFIRMED','REJECTED')", R1)).isZero();
 
         initialNav(PREVIOUS);
-        schedulerAt("2026-12-17T21:00:00Z").run();       // the 4 PM scheduler produces today's NAV
-        assertThat(execution.executeTradeDate(DATE).counts()).containsEntry("confirmed", 1);
+        schedulerAt("2026-12-17T21:00:00Z").run();       // the 4 PM scheduler produces today's NAV and then executes the waiting order
+        assertThat(execution.executeTradeDate(DATE).counts()).as("already executed by the scheduler: no duplicate").containsEntry("confirmed", 0);
         assertThat(status(R1)).isEqualTo("CONFIRMED");
     }
 
@@ -990,5 +990,135 @@ class PostgresWorkflowTest {
         assertThat(jdbc.queryForObject("SELECT processing_status FROM FC_message_inbox_tbl WHERE message_id=?", String.class, id60)).isEqualTo("PROCESSED");
         assertThatThrownBy(() -> jdbc.update("INSERT INTO FC_message_inbox_tbl (message_id, message_type, received_at, processing_status) VALUES (?, 'ORDER_BATCH', ?, 'RECEIVED')",
                 "M".repeat(61), Timestamp.valueOf("2026-12-17 11:00:00"))).isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    // ------------------------------------------------------------------ scheduled NAV -> execution workflow and query endpoints
+
+    private List<String> navValues(LocalDate date) {
+        return jdbc.queryForList("SELECT nav_value::text FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", String.class, date);
+    }
+
+    @Test
+    void scheduledWorkflow_generatesNav_thenExecutesEveryWaitingOrder_andARerunChangesNothing() {
+        initialNav(PREVIOUS);
+        receipt.processTradeDate(DATE);                                       // six seed orders now WAITING_FOR_NAV
+        assertThat(count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status = 'WAITING_FOR_NAV'")).isEqualTo(6);
+
+        schedulerAt("2026-12-17T21:00:00Z").run();                            // 16:00 New York: NAV first, then execution
+
+        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", DATE)).isEqualTo(SECURITIES);
+        assertThat(count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status = 'WAITING_FOR_NAV'")).isZero();
+        long confirmedCount = count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status = 'CONFIRMED'");
+        long rejectedCount = count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status = 'REJECTED'");
+        assertThat(confirmedCount + rejectedCount).isEqualTo(6);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(confirmedCount);
+        assertThat(count("SELECT COUNT(*) FROM FC_message_outbox_tbl WHERE message_type = 'CONFIRMATION'")).isEqualTo(confirmedCount);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_master_tbl WHERE current_units < 0")).isZero();
+        assertThat(confirmedCount).as("R1-R5 are valid for any NAV in the +-10% range").isGreaterThanOrEqualTo(5);
+
+        List<String> nav = navValues(DATE);
+        List<String> holdings = jdbc.queryForList("SELECT dist_acc_id||'/'||security_id||'='||current_units FROM FC_position_master_tbl ORDER BY 1", String.class);
+        schedulerAt("2026-12-17T21:00:05Z").run();                            // rerun / restart at 16:00:05
+
+        assertThat(navValues(DATE)).isEqualTo(nav);
+        assertThat(jdbc.queryForList("SELECT dist_acc_id||'/'||security_id||'='||current_units FROM FC_position_master_tbl ORDER BY 1", String.class)).isEqualTo(holdings);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(confirmedCount);
+        assertThat(count("SELECT COUNT(*) FROM FC_message_outbox_tbl WHERE message_type = 'CONFIRMATION'")).isEqualTo(confirmedCount);
+        assertThat(count("SELECT COUNT(*) FROM FC_order_status_history_tbl WHERE status = 'CONFIRMED'")).isEqualTo(confirmedCount);
+    }
+
+    @Test
+    void scheduledWorkflow_missingNavLeavesOrdersWaiting_andALaterRunCompletesThem() {
+        setNav(PREVIOUS, A, BigDecimal.TEN);                                  // only security A has NAV history
+        clearSeedOrders();
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        order(R2, "P01", "ACC0233", C, "5000", null, 2);
+        receipt.processTradeDate(DATE);
+
+        schedulerAt("2026-12-17T21:00:00Z").run();
+        assertThat(status(R1)).isEqualTo("CONFIRMED");
+        assertThat(status(R2)).as("no NAV for C yet").isEqualTo("WAITING_FOR_NAV");
+        assertThat(units("ACC0233", C)).isNull();
+        BigDecimal navA = jdbc.queryForObject("SELECT nav_value FROM FC_nav_tbl WHERE security_id=? AND nav_date=?", BigDecimal.class, A, DATE);
+
+        setNav(PREVIOUS, C, new BigDecimal("25"));                            // history for C arrives later
+        schedulerAt("2026-12-17T21:30:00Z").run();
+        assertThat(status(R2)).isEqualTo("CONFIRMED");
+        assertThat(jdbc.queryForObject("SELECT nav_value FROM FC_nav_tbl WHERE security_id=? AND nav_date=?", BigDecimal.class, A, DATE))
+                .as("A's posted NAV is never overwritten").isEqualByComparingTo(navA);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(2);
+    }
+
+    @Test
+    void scheduledWorkflow_onANonTradingDay_executesNothing() {
+        initialNav(PREVIOUS);
+        receipt.processTradeDate(DATE);
+        schedulerAt("2026-12-19T21:00:00Z").run();                            // Saturday
+        assertThat(count("SELECT COUNT(*) FROM FC_inbound_orders_master_tbl WHERE status = 'WAITING_FOR_NAV'")).isEqualTo(6);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isZero();
+    }
+
+    @Test
+    void scheduledWorkflow_rollsBackAFailedOrder_andTheManualEndpointRecoversIt() throws Exception {
+        clearSeedOrders();
+        initialNav(PREVIOUS);
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        receipt.processTradeDate(DATE);
+        org.mockito.Mockito.doThrow(new IllegalStateException("simulated database failure")).doCallRealMethod()
+                .when(positionRepository).applyDelta(any(), any(), any());
+
+        schedulerAt("2026-12-17T21:00:00Z").run();                            // technical failure is logged, not thrown
+        assertThat(status(R1)).isEqualTo("WAITING_FOR_NAV");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isZero();
+
+        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.counts.confirmed").value(1));
+        assertThat(status(R1)).isEqualTo("CONFIRMED");
+    }
+
+    @Test
+    void confirmedOrdersEndpoint_filtersPagesAndShowsExchangeDestination() throws Exception {
+        clearSeedOrders();
+        initialNav(DATE);
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        order(EX, "E01", "ACC0122", A, B, "60", 2);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        mvc.perform(get("/api/query/confirmed-orders")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(2)).andExpect(jsonPath("$.items.length()").value(2));
+        mvc.perform(get("/api/query/confirmed-orders").param("date", "2026-12-17")).andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get("/api/query/confirmed-orders").param("date", "2026-12-18")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/query/confirmed-orders").param("referenceId", EX))
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.items[0].referenceId").value(EX)).andExpect(jsonPath("$.items[0].orderTypeCode").value("E01"))
+                .andExpect(jsonPath("$.items[0].tradeDate").value("2026-12-17")).andExpect(jsonPath("$.items[0].distAccId").value("ACC0122"))
+                .andExpect(jsonPath("$.items[0].securityId").value(A)).andExpect(jsonPath("$.items[0].nav").value(10.0))
+                .andExpect(jsonPath("$.items[0].units").value(60.0)).andExpect(jsonPath("$.items[0].amount").value(600.0))
+                .andExpect(jsonPath("$.items[0].destinationSecurityId").value(B)).andExpect(jsonPath("$.items[0].destinationNav").value(20.0))
+                .andExpect(jsonPath("$.items[0].destinationUnits").value(30.0));
+        mvc.perform(get("/api/query/confirmed-orders").param("referenceId", R1))
+                .andExpect(jsonPath("$.items[0].destinationSecurityId").doesNotExist()).andExpect(jsonPath("$.items[0].destinationNav").doesNotExist());
+        mvc.perform(get("/api/query/confirmed-orders").param("referenceId", "NOPE")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/query/confirmed-orders").param("size", "1").param("page", "1"))
+                .andExpect(jsonPath("$.items.length()").value(1)).andExpect(jsonPath("$.totalPages").value(2)).andExpect(jsonPath("$.items[0].referenceId").value(EX));
+        mvc.perform(get("/api/query/confirmed-orders").param("size", "0")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+        mvc.perform(get("/api/query/confirmed-orders").param("date", "17-12-2026")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+    }
+
+    @Test
+    void positionsEndpoint_filtersByAccountAndSecurity_andPages() throws Exception {
+        mvc.perform(get("/api/query/positions")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(3)).andExpect(jsonPath("$.items[0].distAccId").value("ACC0122"))
+                .andExpect(jsonPath("$.items[0].securityId").value(A)).andExpect(jsonPath("$.items[0].currentUnits").value(500.0));
+        mvc.perform(get("/api/query/positions").param("distAccId", "ACC0122")).andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get("/api/query/positions").param("securityId", A)).andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get("/api/query/positions").param("distAccId", "ACC0576").param("securityId", A))
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].currentUnits").value(150.0));
+        mvc.perform(get("/api/query/positions").param("distAccId", "NOPE")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/query/positions").param("size", "2").param("page", "1"))
+                .andExpect(jsonPath("$.items.length()").value(1)).andExpect(jsonPath("$.totalPages").value(2));
+        mvc.perform(get("/api/query/positions").param("page", "-1")).andExpect(MockMvcResultMatchers.status().isBadRequest());
     }
 }

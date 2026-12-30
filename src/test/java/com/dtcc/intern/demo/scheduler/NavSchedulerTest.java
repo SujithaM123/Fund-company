@@ -2,6 +2,8 @@ package com.dtcc.intern.demo.scheduler;
 
 import com.dtcc.intern.demo.config.SchedulerConfig;
 import com.dtcc.intern.demo.dto.PhaseResult;
+import com.dtcc.intern.demo.exception.PhaseBlockedException;
+import com.dtcc.intern.demo.service.ExecutionService;
 import com.dtcc.intern.demo.service.NavService;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -25,13 +27,15 @@ import static org.mockito.Mockito.when;
 
 class NavSchedulerTest {
 
+    private static ExecutionService EXEC = mock(ExecutionService.class);
+
     private static NavScheduler schedulerAt(String utcInstant, NavService service) {
         return schedulerAt(utcInstant, "America/New_York", service);
     }
 
     private static NavScheduler schedulerAt(String utcInstant, String zone, NavService service) {
         Clock clock = Clock.fixed(Instant.parse(utcInstant), ZoneOffset.UTC);
-        return new NavScheduler(service, clock, zone);
+        return new NavScheduler(service, EXEC, clock, zone);
     }
 
     private static NavService navServiceReturningCompleted() {
@@ -48,12 +52,49 @@ class NavSchedulerTest {
         verify(service).generateNav(LocalDate.of(2026, 12, 17), null, null);
     }
 
+    @org.junit.jupiter.api.BeforeEach
+    void freshExecutionMock() {
+        EXEC = mock(ExecutionService.class);
+        when(EXEC.executeTradeDate(any())).thenReturn(new PhaseResult("EXECUTE", LocalDate.of(2026, 12, 17), PhaseResult.COMPLETED,
+                Map.of("confirmed", 5), List.of("5 confirmed")));
+    }
+
     @Test
-    void callsOnlyNavGeneration_andNothingElse() {
+    void executesTheSameBusinessDate_afterNavGeneration_usingTheExistingServices() {
         NavService service = navServiceReturningCompleted();
         schedulerAt("2026-12-17T21:00:00Z", service).run();
-        verify(service).generateNav(any(), any(), any());
-        verifyNoMoreInteractions(service);
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(service, EXEC);
+        order.verify(service).generateNav(LocalDate.of(2026, 12, 17), null, null);
+        order.verify(EXEC).executeTradeDate(LocalDate.of(2026, 12, 17));
+        verifyNoMoreInteractions(service, EXEC);
+    }
+
+    @Test
+    void executionIsSkipped_whenNavGenerationFails() {
+        NavService service = mock(NavService.class);
+        when(service.generateNav(any(), any(), any())).thenThrow(new IllegalArgumentException("2026-12-19 is not a trading day"));
+        schedulerAt("2026-12-19T21:00:00Z", service).run();
+        verify(EXEC, never()).executeTradeDate(any());
+    }
+
+    @Test
+    void executionStillRuns_whenSomeSecuritiesWereSkippedForMissingNav() {
+        NavService service = mock(NavService.class);
+        when(service.generateNav(any(), any(), any())).thenReturn(new PhaseResult("NAV", LocalDate.of(2026, 12, 17), PhaseResult.COMPLETED,
+                Map.of("generated", 7, "skippedMissingPreviousNav", 1), List.of("7 NAV(s) generated", "Skipped S9")));
+        schedulerAt("2026-12-17T21:00:00Z", service).run();
+        verify(EXEC).executeTradeDate(LocalDate.of(2026, 12, 17));
+    }
+
+    @Test
+    void aBlockedOrFailedExecutionIsLoggedNotThrown_andTheNextRunTriesAgain() {
+        NavService service = navServiceReturningCompleted();
+        when(EXEC.executeTradeDate(any())).thenThrow(new PhaseBlockedException("earlier date unresolved"))
+                .thenReturn(new PhaseResult("EXECUTE", LocalDate.of(2026, 12, 17), PhaseResult.PARTIAL, Map.of("failed", 1), List.of("x", "y")));
+        NavScheduler scheduler = schedulerAt("2026-12-17T21:00:00Z", service);
+        scheduler.run();
+        scheduler.run();
+        verify(EXEC, times(2)).executeTradeDate(LocalDate.of(2026, 12, 17));
     }
 
     @Test
@@ -126,6 +167,7 @@ class NavSchedulerTest {
         ApplicationContextRunner runner = new ApplicationContextRunner()
                 .withUserConfiguration(NavScheduler.class, SchedulerConfig.class)
                 .withBean(NavService.class, () -> mock(NavService.class))
+                .withBean(ExecutionService.class, () -> mock(ExecutionService.class))
                 .withBean(Clock.class, Clock::systemUTC);
 
         runner.run(context -> assertThat(context).doesNotHaveBean(NavScheduler.class));

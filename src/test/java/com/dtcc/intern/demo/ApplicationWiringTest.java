@@ -51,11 +51,12 @@ class ApplicationWiringTest {
     void openApiDocumentListsEveryRequiredEndpoint() throws Exception {
         String api = mvc.perform(get("/v3/api-docs")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         for (String path : new String[]{"/api/phases/receipt", "/api/phases/execute", "/api/query/orders", "/api/query/orders/{referenceId}",
-                "/api/query/orders/{referenceId}/history", "/api/query/nav", "/api/query/inbox", "/api/query/outbox"}) {
+                "/api/query/orders/{referenceId}/history", "/api/query/nav", "/api/query/inbox", "/api/query/outbox",
+                "/api/query/confirmed-orders", "/api/query/positions"}) {
             assertThat(api).as(path).contains("\"" + path + "\"");
         }
         for (String later : new String[]{"/api/phases/nav", "/api/phases/daily", "/api/phases/all", "/api/recon",
-                "/api/query/positions", "/api/query/recon", "/api/query/orders/{referenceId}/confirmation"}) {
+                "/api/query/positions/daily", "/api/query/recon", "/api/query/orders/{referenceId}/confirmation"}) {
             assertThat(api).as("not before its milestone: " + later).doesNotContain("\"" + later + "\"");
         }
     }

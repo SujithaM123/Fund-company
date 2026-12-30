@@ -1,18 +1,22 @@
 package com.dtcc.intern.demo.service;
 
+import com.dtcc.intern.demo.dto.ConfirmationResponse;
 import com.dtcc.intern.demo.dto.InboxResponse;
 import com.dtcc.intern.demo.dto.NavResponse;
 import com.dtcc.intern.demo.dto.OrderResponse;
 import com.dtcc.intern.demo.dto.OutboxResponse;
 import com.dtcc.intern.demo.dto.PageResponse;
+import com.dtcc.intern.demo.dto.PositionResponse;
 import com.dtcc.intern.demo.dto.StatusHistoryResponse;
 import com.dtcc.intern.demo.entity.InboundOrderMaster;
 import com.dtcc.intern.demo.exception.ResourceNotFoundException;
+import com.dtcc.intern.demo.repository.ConfirmedOrderRepository;
 import com.dtcc.intern.demo.repository.InboundOrderRepository;
 import com.dtcc.intern.demo.repository.MessageInboxRepository;
 import com.dtcc.intern.demo.repository.NavRepository;
 import com.dtcc.intern.demo.repository.OrderStatusHistoryRepository;
 import com.dtcc.intern.demo.repository.OutboxRepository;
+import com.dtcc.intern.demo.repository.PositionRepository;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
@@ -29,14 +33,19 @@ public class QueryService {
     private final NavRepository navRepository;
     private final MessageInboxRepository inboxRepository;
     private final OutboxRepository outboxRepository;
+    private final ConfirmedOrderRepository confirmedOrderRepository;
+    private final PositionRepository positionRepository;
 
     public QueryService(InboundOrderRepository orderRepository, OrderStatusHistoryRepository historyRepository,
-                        NavRepository navRepository, MessageInboxRepository inboxRepository, OutboxRepository outboxRepository) {
+                        NavRepository navRepository, MessageInboxRepository inboxRepository, OutboxRepository outboxRepository,
+                        ConfirmedOrderRepository confirmedOrderRepository, PositionRepository positionRepository) {
         this.orderRepository = orderRepository;
         this.historyRepository = historyRepository;
         this.navRepository = navRepository;
         this.inboxRepository = inboxRepository;
         this.outboxRepository = outboxRepository;
+        this.confirmedOrderRepository = confirmedOrderRepository;
+        this.positionRepository = positionRepository;
     }
 
     public PageResponse<OrderResponse> orders(LocalDate date, String status, int page, int size) {
@@ -67,6 +76,18 @@ public class QueryService {
     public PageResponse<OutboxResponse> outbox(String messageType, String deliveryStatus, int page, int size) {
         checkPaging(page, size);
         return outboxRepository.findPage(messageType, deliveryStatus, page, size).map(OutboxResponse::from);
+    }
+
+    /** Confirmed orders with pricing (and exchange destination details); both filters optional. */
+    public PageResponse<ConfirmationResponse> confirmedOrders(LocalDate date, String referenceId, int page, int size) {
+        checkPaging(page, size);
+        return confirmedOrderRepository.findConfirmationPage(date, referenceId, page, size);
+    }
+
+    /** Current holdings; both filters optional. */
+    public PageResponse<PositionResponse> positions(String distAccId, String securityId, int page, int size) {
+        checkPaging(page, size);
+        return positionRepository.findPage(distAccId, securityId, page, size).map(PositionResponse::from);
     }
 
     private InboundOrderMaster requireOrder(String referenceId) {
