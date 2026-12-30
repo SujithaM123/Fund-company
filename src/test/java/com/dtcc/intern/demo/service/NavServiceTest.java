@@ -28,9 +28,6 @@ import static org.mockito.Mockito.when;
 
 class NavServiceTest {
 
-    /** Initial NAV by security id, as application.yml configures them (S1/S2/S3 are the test securities). */
-    private static final com.dtcc.intern.demo.config.NavBootstrapProperties PRICES = new com.dtcc.intern.demo.config.NavBootstrapProperties(
-            new BigDecimal("10"), java.util.Map.of("S1", new BigDecimal("10"), "S2", new BigDecimal("20"), "S3", new BigDecimal("25")));
 
     private static final LocalDate THURSDAY = LocalDate.of(2026, 12, 17);
     private static final LocalDate WEDNESDAY = LocalDate.of(2026, 12, 16);
@@ -43,7 +40,7 @@ class NavServiceTest {
     void setUp() {
         navRepository = mock(NavRepository.class);
         masterData = mock(MasterDataRepository.class);
-        service = new NavService(navRepository, masterData, new BigDecimal("0.10"), PRICES);
+        service = new NavService(navRepository, masterData, new BigDecimal("0.10"));
         when(masterData.findAllActiveSecurities()).thenReturn(List.of(sec("S1"), sec("S2"), sec("S3")));
         when(navRepository.insertIfAbsent(anyString(), any(), any())).thenReturn(true);
     }
@@ -151,20 +148,8 @@ class NavServiceTest {
     }
 
     @Test
-    void bootstrap_createsDemoPricesForPreviousTradingDayOnly_andNeverOverwrites() {
-        when(navRepository.insertIfAbsent(eq("S3"), any(), any())).thenReturn(false);   // already present
-
-        PhaseResult result = service.bootstrapPreviousDay(THURSDAY);
-
-        assertThat(result.counts()).containsEntry("created", 2).containsEntry("alreadyExisting", 1);
-        verify(navRepository).insertIfAbsent(eq("S1"), eq(WEDNESDAY), argEq("10"));
-        verify(navRepository).insertIfAbsent(eq("S2"), eq(WEDNESDAY), argEq("20"));
-        verify(navRepository).insertIfAbsent(eq("S3"), eq(WEDNESDAY), argEq("25"));
-    }
-
-    @Test
     void defaultFluctuationComesFromConfiguration() {
-        NavService zero = new NavService(navRepository, masterData, BigDecimal.ZERO, PRICES);
+        NavService zero = new NavService(navRepository, masterData, BigDecimal.ZERO);
         previousNav("S1", "10"); previousNav("S2", "20"); previousNav("S3", "25");
         zero.generateNav(THURSDAY, null, 7L);
         verify(navRepository).insertIfAbsent(eq("S1"), eq(THURSDAY), argEq("10"));

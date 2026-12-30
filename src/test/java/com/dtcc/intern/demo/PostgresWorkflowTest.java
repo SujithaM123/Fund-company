@@ -3,6 +3,8 @@ package com.dtcc.intern.demo;
 import com.dtcc.intern.demo.dto.PhaseResult;
 import com.dtcc.intern.demo.exception.PhaseBlockedException;
 import com.dtcc.intern.demo.scheduler.NavScheduler;
+import com.dtcc.intern.demo.repository.PositionRepository;
+import com.dtcc.intern.demo.service.ExecutionService;
 import com.dtcc.intern.demo.service.NavService;
 import com.dtcc.intern.demo.service.ReceiptProcessingService;
 import org.junit.jupiter.api.BeforeEach;
@@ -12,6 +14,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.support.EncodedResource;
@@ -45,12 +48,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.contains;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.reset;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
 /**
- * MILESTONES 1-3 - receipt stage, NAV simulation and the NAV scheduler (no pricing, execution, positions, reconciliation). Real-PostgreSQL workflow tests against a DISPOSABLE test database that already contains the 20 fc_
+ * MILESTONES 1-4 - receipt, NAV generation and scheduler, pricing, final validation and atomic execution (no daily positions, reconciliation, ActiveMQ or webhooks). Real-PostgreSQL workflow tests against a DISPOSABLE test database that already contains the 20 fc_
  * tables of the FINAL schema (see README). Before every test the data tables are emptied and the FINAL seed
  * script (db/02-postgresql-seed-...) is loaded again, so every test starts from exactly the office seed data:
  * 8 securities, 4 distributor accounts, 6 orders (17-digit references, trade date 2026-12-17), 3 positions,
@@ -78,9 +85,9 @@ class PostgresWorkflowTest {
     private static final LocalDate PREVIOUS = LocalDate.of(2026, 12, 16);
 
     // Final seed identifiers (strings; the reference prefix 20261221 is NOT the trade date, which is 2026-12-17).
-    private static final String A = "US0000000010";      // HDFC Large Cap Equity, FF001, minimum 1000, bootstrap NAV 10
+    private static final String A = "US0000000010";      // HDFC Large Cap Equity, FF001, minimum 1000, NAV 10 in the tests
     private static final String B = "US0000000028";      // HDFC Mid Cap Equity,   FF001, minimum 500,  bootstrap NAV 20
-    private static final String C = "US0000000036";      // ICICI Core Bond,       FF002, minimum 2500, bootstrap NAV 25
+    private static final String C = "US0000000036";      // ICICI Core Bond,       FF002, minimum 2500, NAV 25 in the tests
     private static final String R1 = "20261221000000001";
     private static final String R2 = "20261221000000002";
     private static final String R3 = "20261221000000003";
@@ -97,6 +104,10 @@ class PostgresWorkflowTest {
     private ReceiptProcessingService receipt;
     @Autowired
     private NavService navService;
+    @Autowired
+    private ExecutionService execution;
+    @MockitoSpyBean
+    private PositionRepository positionRepository;
 
     // ------------------------------------------------------------------ fixture
 
@@ -203,8 +214,11 @@ class PostgresWorkflowTest {
         return jdbc.queryForObject("SELECT remarks FROM FC_order_status_history_tbl WHERE reference_id=? AND status=?", String.class, ref, status);
     }
 
+    /** Current units of an account/security, or null when the account has no position row. */
     private BigDecimal units(String acc, String sec) {
-        return jdbc.queryForObject("SELECT current_units FROM FC_position_master_tbl WHERE dist_acc_id=? AND security_id=?", BigDecimal.class, acc, sec);
+        List<BigDecimal> rows = jdbc.queryForList("SELECT current_units FROM FC_position_master_tbl WHERE dist_acc_id=? AND security_id=?",
+                BigDecimal.class, acc, sec);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     // ------------------------------------------------------------------ the six seed orders
@@ -421,7 +435,6 @@ class PostgresWorkflowTest {
                 .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.totalElements").value(6))
                 .andExpect(jsonPath("$.items[*].deliveryStatus", org.hamcrest.Matchers.everyItem(org.hamcrest.Matchers.equalTo("PENDING"))));
         mvc.perform(post("/api/phases/receipt")).andExpect(MockMvcResultMatchers.status().isBadRequest());
-        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isNotFound());
     }
 
     // ------------------------------------------------------------------ order retrieval by reference id
@@ -472,66 +485,56 @@ class PostgresWorkflowTest {
         mvc.perform(get("/api/query/outbox").param("deliveryStatus", "SENT")).andExpect(jsonPath("$.totalElements").value(0));
     }
 
-    // ------------------------------------------------------------------ NAV simulation, retrieval, duplicate prevention
 
-    @Test
-    void navEndpoint_withoutHistoryGeneratesNothing_bootstrapIsExplicit_andARerunNeverOverwrites() throws Exception {
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
-                .andExpect(jsonPath("$.counts.generated").value(0)).andExpect(jsonPath("$.counts.skippedMissingPreviousNav").value(SECURITIES));
-        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl")).as("nothing is bootstrapped automatically").isZero();
-        mvc.perform(get("/api/query/nav").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
-                .andExpect(jsonPath("$.length()").value(0));
+    // ------------------------------------------------------------------ NAV: SQL-loaded history, generation, retrieval
 
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("bootstrap", "true").param("fluctuation", "0").param("seed", "1"))
-                .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.counts.generated").value(SECURITIES))
-                .andExpect(jsonPath("$.messages[1]").value("Bootstrap: 8 created, 0 already existing"));
-        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", PREVIOUS)).isEqualTo(SECURITIES);
-        mvc.perform(get("/api/query/nav").param("date", "2026-12-17")).andExpect(jsonPath("$.length()").value(SECURITIES))
-                .andExpect(jsonPath("$[0].securityId").value(A)).andExpect(jsonPath("$[0].navValue").value(10.0));
-        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", B)).andExpect(jsonPath("$.length()").value(1))
-                .andExpect(jsonPath("$[0].securityId").value(B)).andExpect(jsonPath("$[0].navValue").value(20.0));
-        mvc.perform(get("/api/query/nav").param("date", "2026-12-16").param("securityId", C)).andExpect(jsonPath("$[0].navValue").value(25.0));
-
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("fluctuation", "0.5").param("seed", "2"))
-                .andExpect(jsonPath("$.counts.generated").value(0)).andExpect(jsonPath("$.counts.alreadyExisting").value(SECURITIES));
-        mvc.perform(get("/api/query/nav").param("date", "2026-12-17").param("securityId", B)).andExpect(jsonPath("$[0].navValue").value(20.0));
-
-        mvc.perform(get("/api/query/nav")).andExpect(MockMvcResultMatchers.status().isBadRequest());
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-19")).andExpect(MockMvcResultMatchers.status().isBadRequest());
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("fluctuation", "1")).andExpect(MockMvcResultMatchers.status().isBadRequest());
-    }
-
-    @Test
-    void navFluctuation_staysWithinTheConfiguredRange_andUsesThePreviousTradingDay() {
-        navService.bootstrapPreviousDay(DATE);
-        navService.generateNav(DATE, null, 7L);       // default fluctuation 0.10
-
-        List<BigDecimal> previous = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, PREVIOUS);
-        List<BigDecimal> today = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE);
-        assertThat(today).hasSize(SECURITIES);
-        for (int i = 0; i < SECURITIES; i++) {
-            assertThat(today.get(i)).isBetween(previous.get(i).multiply(new BigDecimal("0.90")), previous.get(i).multiply(new BigDecimal("1.10")));
+    /** Initial NAV values are managed with SQL: this loads one NAV per security (A 10, B 20, C 25, the other five 10). */
+    private void initialNav(LocalDate date) {
+        for (String securityId : jdbc.queryForList("SELECT security_id FROM FC_security_tbl ORDER BY security_id", String.class)) {
+            BigDecimal value = securityId.equals(B) ? new BigDecimal("20") : securityId.equals(C) ? new BigDecimal("25") : BigDecimal.TEN;
+            setNav(date, securityId, value);
         }
-        // Monday 2026-12-21: its previous trading day is Friday 2026-12-18, which has no NAV, so every security is skipped.
-        PhaseResult monday = navService.generateNav(LocalDate.of(2026, 12, 21), null, 7L);
-        assertThat(monday.counts()).containsEntry("generated", 0).containsEntry("skippedMissingPreviousNav", SECURITIES);
     }
 
-    // ------------------------------------------------------------------ 4 PM scheduler against the real database
+    private void setNav(LocalDate date, String securityId, BigDecimal value) {
+        jdbc.update("DELETE FROM FC_nav_tbl WHERE security_id=? AND nav_date=?", securityId, date);
+        jdbc.update("INSERT INTO FC_nav_tbl (security_id, nav_date, nav_value) VALUES (?,?,?)", securityId, date, value);
+    }
+
+    private BigDecimal confirmed(String ref, String column) {
+        return jdbc.queryForObject("SELECT " + column + " FROM FC_confirmed_orders_master_tbl WHERE reference_id=?", BigDecimal.class, ref);
+    }
 
     private NavScheduler schedulerAt(String utcInstant) {
         return new NavScheduler(navService, Clock.fixed(Instant.parse(utcInstant), ZoneOffset.UTC), "America/New_York");
     }
 
     @Test
-    void scheduler_generatesNavOnce_neverOverwrites_andNeverBootstrapsMissingHistory() {
-        schedulerAt("2026-12-17T21:00:00Z").run();      // 16:00 New York, but there is no previous-day NAV yet
+    void navEndpointIsRemoved_andNavIsRetrievedWithGet() throws Exception {
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isNotFound());
+        initialNav(PREVIOUS);
+        schedulerAt("2026-12-17T21:00:00Z").run();
+
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.length()").value(SECURITIES)).andExpect(jsonPath("$[0].securityId").value(A));
+        mvc.perform(get("/api/query/nav").param("date", "2026-12-16").param("securityId", B)).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].navValue").value(20.0));
+        mvc.perform(get("/api/query/nav")).andExpect(MockMvcResultMatchers.status().isBadRequest());
+    }
+
+    @Test
+    void scheduler_generatesNavFromThePreviousTradingDay_withinTheFluctuationRange_once_andNeverOverwrites() {
+        schedulerAt("2026-12-17T21:00:00Z").run();      // 16:00 New York, but no NAV history has been loaded yet
         assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl")).as("no automatic bootstrap").isZero();
 
-        navService.bootstrapPreviousDay(DATE);           // explicit, manual bootstrap
+        initialNav(PREVIOUS);                            // initial NAV is loaded with SQL
         schedulerAt("2026-12-17T21:00:00Z").run();
-        assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", DATE)).isEqualTo(SECURITIES);
+        List<BigDecimal> previous = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, PREVIOUS);
         List<BigDecimal> first = jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE);
+        assertThat(first).hasSize(SECURITIES);
+        for (int i = 0; i < SECURITIES; i++) {
+            assertThat(first.get(i)).isBetween(previous.get(i).multiply(new BigDecimal("0.90")), previous.get(i).multiply(new BigDecimal("1.10")));
+        }
 
         schedulerAt("2026-12-17T21:00:05Z").run();      // restart / rerun: idempotent
         assertThat(jdbc.queryForList("SELECT nav_value FROM FC_nav_tbl WHERE nav_date = ? ORDER BY security_id", BigDecimal.class, DATE))
@@ -542,9 +545,416 @@ class PostgresWorkflowTest {
 
     @Test
     void scheduler_onAWeekend_failsSafely_andCreatesNothing() {
-        navService.bootstrapPreviousDay(DATE);
+        initialNav(PREVIOUS);
         schedulerAt("2026-12-19T21:00:00Z").run();       // Saturday: logged, not thrown
         assertThat(count("SELECT COUNT(*) FROM FC_nav_tbl WHERE nav_date = ?", LocalDate.of(2026, 12, 19))).isZero();
+    }
+
+    @Test
+    void navGeneration_neverOverwritesAndSkipsSecuritiesWithoutAPreviousNav() {
+        setNav(PREVIOUS, A, BigDecimal.TEN);
+        setNav(PREVIOUS, C, new BigDecimal("25"));       // the other six securities have no NAV history
+
+        PhaseResult first = navService.generateNav(DATE, BigDecimal.ZERO, 1L);
+        assertThat(first.counts()).containsEntry("generated", 2).containsEntry("skippedMissingPreviousNav", SECURITIES - 2);
+
+        jdbc.update("UPDATE FC_nav_tbl SET nav_value = 99 WHERE security_id=? AND nav_date=?", A, DATE);
+        PhaseResult second = navService.generateNav(DATE, new BigDecimal("0.10"), 5L);
+        assertThat(second.counts()).containsEntry("generated", 0).containsEntry("alreadyExisting", 2);
+        assertThat(jdbc.queryForObject("SELECT nav_value FROM FC_nav_tbl WHERE security_id=? AND nav_date=?", BigDecimal.class, A, DATE))
+                .isEqualByComparingTo("99");
+        // Monday's previous trading day is Friday, which has no NAV: everything is skipped.
+        assertThat(navService.generateNav(LocalDate.of(2026, 12, 21), null, 7L).counts()).containsEntry("generated", 0);
+    }
+
+    // ------------------------------------------------------------------ Milestone 4: execution of the six seed orders
+
+    @Test
+    void executeEndpoint_seedScenario_fiveConfirmedOneRejected_positionsHistoryAndOutbox() throws Exception {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+
+        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.phase").value("EXECUTE")).andExpect(jsonPath("$.status").value("COMPLETED"))
+                .andExpect(jsonPath("$.counts.confirmed").value(5)).andExpect(jsonPath("$.counts.rejected").value(1))
+                .andExpect(jsonPath("$.counts.stillWaitingForNav").value(0));
+
+        for (String ref : List.of(R1, R2, R3, R4, R5)) {
+            assertThat(status(ref)).as(ref).isEqualTo("CONFIRMED");
+        }
+        assertThat(status(R6)).isEqualTo("REJECTED");
+        assertThat(remarks(R6, "REJECTED")).startsWith("FC_SHARES_ACTUAL");        // R5 emptied the account's holding first
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(5);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_exchange_child_tbl")).isZero();
+
+        // P01 10000/10 = 1000 units; P01 5000/25 = 200 (new position); R01 1200/10 = 120; R02 75.5 x 20 = 1510; R03 liquidates the remaining 30.
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("1500");
+        assertThat(units("ACC0233", C)).isEqualByComparingTo("200");
+        assertThat(units("ACC0576", A)).isEqualByComparingTo("0");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("124.5");
+        assertThat(count("SELECT COUNT(*) FROM FC_position_master_tbl WHERE current_units < 0")).isZero();
+        assertThat(confirmed(R1, "units")).isEqualByComparingTo("1000");
+        assertThat(confirmed(R1, "amount")).isEqualByComparingTo("10000");
+        assertThat(confirmed(R3, "units")).isEqualByComparingTo("120");
+        assertThat(confirmed(R4, "amount")).isEqualByComparingTo("1510");
+        assertThat(confirmed(R5, "units")).isEqualByComparingTo("30");
+        assertThat(confirmed(R5, "amount")).isEqualByComparingTo("300");
+        assertThat(confirmed(R1, "nav")).isEqualByComparingTo("10");
+
+        assertThat(jdbc.queryForList("SELECT status FROM FC_order_status_history_tbl WHERE reference_id=? ORDER BY status_at, "
+                + "CASE status WHEN 'RECEIVED' THEN 1 WHEN 'VALIDATED' THEN 2 WHEN 'WAITING_FOR_NAV' THEN 3 WHEN 'PRICED' THEN 4 ELSE 5 END", String.class, R1))
+                .containsExactly("RECEIVED", "VALIDATED", "WAITING_FOR_NAV", "PRICED", "CONFIRMED");
+        assertThat(outbox("ACK")).isEqualTo(6);
+        assertThat(outbox("CONFIRMATION")).isEqualTo(5);
+        assertThat(outbox("REJECTION")).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM FC_message_outbox_tbl WHERE delivery_status <> 'PENDING' OR retry_count <> 0")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", DATE)).as("no daily positions in this milestone").isZero();
+    }
+
+    @Test
+    void duplicateExecution_changesNothing() throws Exception {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        int outboxBefore = count("SELECT COUNT(*) FROM FC_message_outbox_tbl");
+        int historyBefore = count("SELECT COUNT(*) FROM FC_order_status_history_tbl");
+
+        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(jsonPath("$.counts.confirmed").value(0))
+                .andExpect(jsonPath("$.counts.rejected").value(0));
+        assertThat(execution.executeOrder(R1)).isEqualTo(ExecutionService.Outcome.SKIPPED);
+        assertThat(execution.executeOrder(R6)).isEqualTo(ExecutionService.Outcome.SKIPPED);
+
+        assertThat(count("SELECT COUNT(*) FROM FC_message_outbox_tbl")).isEqualTo(outboxBefore);
+        assertThat(count("SELECT COUNT(*) FROM FC_order_status_history_tbl")).isEqualTo(historyBefore);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(5);
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("1500");
+        assertThat(units("ACC0233", C)).isEqualByComparingTo("200");
+    }
+
+    @Test
+    void executeBeforeReceipt_touchesNothing_becauseOnlyWaitingForNavOrdersAreEligible() {
+        initialNav(DATE);
+        PhaseResult result = execution.executeTradeDate(DATE);
+        assertThat(result.counts()).containsEntry("confirmed", 0).containsEntry("rejected", 0);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isZero();
+        assertThat(status(R1)).isEqualTo("RECEIVED");
+    }
+
+    // ------------------------------------------------------------------ pricing of every order type, with rounding
+
+    @Test
+    void allFourSingleLegOrderTypes_priceWithTheRoundingRules_atNav7() {
+        clearSeedOrders();
+        initialNav(DATE);
+        setNav(DATE, A, new BigDecimal("7"));
+        order("20261221000000301", "P01", "ACC0122", A, "10000", null, 1);    // 10000 / 7 = 1428.571428571... -> DOWN  1428.57142857
+        order("20261221000000302", "R01", "ACC0122", A, "100", null, 2);      //   100 / 7 =   14.285714285... -> HALF_UP 14.28571429
+        order("20261221000000303", "R02", "ACC0122", A, "10.5", null, 3);     // 10.5 x 7 = 73.5000
+        order("20261221000000304", "R03", "ACC0122", A, null, null, 4);       // all remaining units x 7, HALF_UP at 4 decimals
+        receipt.processTradeDate(DATE);
+
+        PhaseResult result = execution.executeTradeDate(DATE);
+
+        assertThat(result.counts()).containsEntry("confirmed", 4).containsEntry("rejected", 0);
+        assertThat(confirmed("20261221000000301", "units")).isEqualByComparingTo("1428.57142857");
+        assertThat(confirmed("20261221000000301", "amount")).isEqualByComparingTo("10000");
+        assertThat(confirmed("20261221000000302", "units")).isEqualByComparingTo("14.28571429");
+        assertThat(confirmed("20261221000000302", "amount")).isEqualByComparingTo("100");
+        assertThat(confirmed("20261221000000303", "units")).isEqualByComparingTo("10.5");
+        assertThat(confirmed("20261221000000303", "amount")).isEqualByComparingTo("73.5");
+        // 500 + 1428.57142857 - 14.28571429 - 10.5 = 1903.78571428 units, x 7 = 13326.49999996 -> 13326.5000
+        assertThat(confirmed("20261221000000304", "units")).isEqualByComparingTo("1903.78571428");
+        assertThat(confirmed("20261221000000304", "amount")).isEqualByComparingTo("13326.5");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("0");
+        assertThat(outbox("CONFIRMATION")).isEqualTo(4);
+    }
+
+    @Test
+    void exchange_priceRoundsProceedsHalfUp_thenDestinationUnitsDown() {
+        clearSeedOrders();
+        initialNav(DATE);
+        setNav(DATE, A, new BigDecimal("7"));
+        setNav(DATE, B, new BigDecimal("3"));
+        order(EX, "E01", "ACC0122", A, B, "100", 1);          // proceeds 700.0000; 700 / 3 = 233.333333333 -> DOWN 233.33333333
+        receipt.processTradeDate(DATE);
+
+        assertThat(execution.executeOrder(EX)).isEqualTo(ExecutionService.Outcome.CONFIRMED);
+
+        assertThat(confirmed(EX, "units")).isEqualByComparingTo("100");
+        assertThat(confirmed(EX, "amount")).isEqualByComparingTo("700");
+        assertThat(jdbc.queryForObject("SELECT destination_units FROM FC_confirmed_orders_exchange_child_tbl WHERE reference_id=?", BigDecimal.class, EX))
+                .isEqualByComparingTo("233.33333333");
+        assertThat(jdbc.queryForObject("SELECT destination_nav FROM FC_confirmed_orders_exchange_child_tbl WHERE reference_id=?", BigDecimal.class, EX))
+                .isEqualByComparingTo("3");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("400");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("433.33333333");
+    }
+
+    // ------------------------------------------------------------------ insufficient holdings, never negative
+
+    @Test
+    void insufficientHoldings_areRejected_withoutAnyHoldingChange_forEveryRedemptionType() {
+        clearSeedOrders();
+        initialNav(DATE);
+        order("20261221000000401", "R02", "ACC0122", A, "600", null, 1);      // holds 500 units
+        order("20261221000000402", "R01", "ACC0122", B, "5000", null, 2);     // holds 200 units x 20 = 4000 < 5000
+        order("20261221000000403", "R03", "ACC0233", A, null, null, 3);       // ACC0233 holds nothing
+        receipt.processTradeDate(DATE);
+
+        execution.executeTradeDate(DATE);
+
+        for (String ref : List.of("20261221000000401", "20261221000000402", "20261221000000403")) {
+            assertThat(status(ref)).as(ref).isIn("REJECTED");
+        }
+        assertThat(remarks("20261221000000401", "REJECTED")).startsWith("FC_SHARES_ACTUAL");
+        assertThat(remarks("20261221000000402", "REJECTED")).startsWith("FC_VALUE_ACTUAL");
+        assertThat(remarks("20261221000000403", "REJECTED")).startsWith("FC_SHARES_ACTUAL");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
+        assertThat(units("ACC0233", A)).isNull();
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM FC_position_master_tbl WHERE current_units < 0")).isZero();
+        assertThat(outbox("REJECTION")).isEqualTo(3);
+        assertThat(outbox("CONFIRMATION")).isZero();
+    }
+
+    @Test
+    void twoRedemptionsOfTheSameHolding_theSecondSeesTheReducedBalance_andIsRejected() {
+        clearSeedOrders();
+        initialNav(DATE);
+        order("20261221000000501", "R02", "ACC0122", A, "400", null, 1);
+        order("20261221000000502", "R02", "ACC0122", A, "400", null, 2);      // only 100 left after the first
+        receipt.processTradeDate(DATE);
+
+        execution.executeTradeDate(DATE);
+
+        assertThat(status("20261221000000501")).isEqualTo("CONFIRMED");
+        assertThat(status("20261221000000502")).isEqualTo("REJECTED");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("100");
+    }
+
+    // ------------------------------------------------------------------ missing NAV
+
+    @Test
+    void missingNav_keepsTheOrderWaiting_untilNavExists_andIsNeverRejected() {
+        clearSeedOrders();
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        receipt.processTradeDate(DATE);
+
+        PhaseResult waiting = execution.executeTradeDate(DATE);
+        assertThat(waiting.counts()).containsEntry("stillWaitingForNav", 1).containsEntry("confirmed", 0).containsEntry("rejected", 0);
+        assertThat(status(R1)).isEqualTo("WAITING_FOR_NAV");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(count("SELECT COUNT(*) FROM FC_order_status_history_tbl WHERE reference_id=? AND status IN ('PRICED','CONFIRMED','REJECTED')", R1)).isZero();
+
+        initialNav(PREVIOUS);
+        schedulerAt("2026-12-17T21:00:00Z").run();       // the 4 PM scheduler produces today's NAV
+        assertThat(execution.executeTradeDate(DATE).counts()).containsEntry("confirmed", 1);
+        assertThat(status(R1)).isEqualTo("CONFIRMED");
+    }
+
+    @Test
+    void exchangeWithoutDestinationNav_staysWaiting_andMovesNothing() {
+        clearSeedOrders();
+        setNav(DATE, A, BigDecimal.TEN);                  // source NAV only
+        order(EX, "E01", "ACC0122", A, B, "60", 1);
+        receipt.processTradeDate(DATE);
+
+        assertThat(execution.executeOrder(EX)).isEqualTo(ExecutionService.Outcome.WAITING_FOR_NAV);
+
+        assertThat(status(EX)).isEqualTo("WAITING_FOR_NAV");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
+    }
+
+    // ------------------------------------------------------------------ concurrency and duplicates
+
+    @Test
+    void concurrentExecutionOfTheSameOrder_confirmsItExactlyOnce() throws Exception {
+        clearSeedOrders();
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        receipt.processTradeDate(DATE);
+        initialNav(DATE);
+
+        List<ExecutionService.Outcome> outcomes = inParallel(4, () -> execution.executeOrder(R1));
+
+        assertThat(outcomes).filteredOn(o -> o == ExecutionService.Outcome.CONFIRMED).hasSize(1);
+        assertThat(outcomes).filteredOn(o -> o == ExecutionService.Outcome.SKIPPED).hasSize(3);
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("1500");           // credited once, not four times
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(1);
+        assertThat(outbox("CONFIRMATION")).isEqualTo(1);
+    }
+
+    @Test
+    void twoOrdersCreatingTheSameNewPositionAtOnce_bothSucceedAndTheUnitsAdd() throws Exception {
+        clearSeedOrders();
+        order("20261221000000101", "P01", "ACC0233", C, "2500", null, 1);
+        order("20261221000000102", "P01", "ACC0233", C, "2500", null, 2);
+        receipt.processTradeDate(DATE);
+        initialNav(DATE);
+        assertThat(units("ACC0233", C)).isNull();                                 // no position row yet
+
+        List<String> refs = List.of("20261221000000101", "20261221000000102");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Future<ExecutionService.Outcome>> futures = new ArrayList<>();
+        for (String ref : refs) {
+            futures.add(pool.submit(() -> {
+                go.await();
+                return execution.executeOrder(ref);
+            }));
+        }
+        go.countDown();
+        for (Future<ExecutionService.Outcome> f : futures) {
+            assertThat(f.get()).isEqualTo(ExecutionService.Outcome.CONFIRMED);
+        }
+        pool.shutdown();
+
+        assertThat(units("ACC0233", C)).isEqualByComparingTo("200");              // 100 + 100
+        assertThat(count("SELECT COUNT(*) FROM FC_position_master_tbl WHERE dist_acc_id='ACC0233' AND security_id=?", C)).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentRedemptionsOfOneHolding_neverOverdrawIt() throws Exception {
+        clearSeedOrders();
+        for (int i = 1; i <= 4; i++) {
+            order("2026122100000060" + i, "R02", "ACC0122", A, "300", null, i);     // 4 x 300 against 500 held
+        }
+        receipt.processTradeDate(DATE);
+        initialNav(DATE);
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Future<ExecutionService.Outcome>> futures = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            String ref = "2026122100000060" + i;
+            futures.add(pool.submit(() -> {
+                go.await();
+                return execution.executeOrder(ref);
+            }));
+        }
+        go.countDown();
+        List<ExecutionService.Outcome> outcomes = new ArrayList<>();
+        for (Future<ExecutionService.Outcome> f : futures) {
+            outcomes.add(f.get());
+        }
+        pool.shutdown();
+
+        assertThat(outcomes).filteredOn(o -> o == ExecutionService.Outcome.CONFIRMED).hasSize(1);
+        assertThat(outcomes).filteredOn(o -> o == ExecutionService.Outcome.REJECTED).hasSize(3);
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("200");
+    }
+
+    // ------------------------------------------------------------------ exchange: success, failure, rollback
+
+    private static final String EX = "20261221000000201";
+
+    private void prepareExchange(String ref, String shares) {
+        clearSeedOrders();
+        order(ref, "E01", "ACC0122", A, B, shares, 1);
+        receipt.processTradeDate(DATE);
+        initialNav(DATE);
+    }
+
+    @Test
+    void exchangeSuccess_movesBothLegsAtomically_andStoresTheDestinationSide() {
+        prepareExchange(EX, "60");     // 60 x 10 = 600 proceeds >= 500 minimum; destination NAV 20 -> 30 units
+
+        assertThat(execution.executeOrder(EX)).isEqualTo(ExecutionService.Outcome.CONFIRMED);
+
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("440");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("230");
+        assertThat(confirmed(EX, "amount")).isEqualByComparingTo("600");
+        assertThat(jdbc.queryForObject("SELECT destination_units FROM FC_confirmed_orders_exchange_child_tbl WHERE reference_id=?", BigDecimal.class, EX))
+                .isEqualByComparingTo("30");
+        assertThat(status(EX)).isEqualTo("CONFIRMED");
+        assertThat(outbox("CONFIRMATION")).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT payload FROM FC_message_outbox_tbl WHERE message_type='CONFIRMATION'", String.class))
+                .contains("\"destinationSecurityId\":\"" + B + "\"").contains("\"destinationUnits\":30");
+    }
+
+    @Test
+    void exchangeDestinationLegFailure_rollsBackTheSourceDebitConfirmationHistoryAndOutbox_andRetrySucceeds() {
+        prepareExchange(EX, "60");
+        int historyBefore = count("SELECT COUNT(*) FROM FC_order_status_history_tbl");
+        int outboxBefore = count("SELECT COUNT(*) FROM FC_message_outbox_tbl");
+        doThrow(new IllegalStateException("simulated destination failure"))
+                .when(positionRepository).applyDelta(eq("ACC0122"), eq(B), any());
+
+        assertThatThrownBy(() -> execution.executeOrder(EX)).isInstanceOf(IllegalStateException.class);
+
+        assertThat(units("ACC0122", A)).as("source debit rolled back").isEqualByComparingTo("500");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_exchange_child_tbl")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM FC_order_status_history_tbl")).isEqualTo(historyBefore);
+        assertThat(count("SELECT COUNT(*) FROM FC_message_outbox_tbl")).isEqualTo(outboxBefore);
+        assertThat(status(EX)).as("retryable, not rejected").isEqualTo("WAITING_FOR_NAV");
+
+        reset(positionRepository);                                            // failure cleared: safe reprocessing
+        assertThat(execution.executeOrder(EX)).isEqualTo(ExecutionService.Outcome.CONFIRMED);
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("440");       // debited once, not twice
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("230");
+    }
+
+    @Test
+    void technicalFailureDuringTheDay_leavesTheOrderRetryable_andTheOthersStillRun() {
+        clearSeedOrders();
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        order(R2, "P01", "ACC0233", C, "5000", null, 2);
+        receipt.processTradeDate(DATE);
+        initialNav(DATE);
+        doThrow(new IllegalStateException("simulated failure")).when(positionRepository).applyDelta(eq("ACC0122"), eq(A), any());
+
+        PhaseResult result = execution.executeTradeDate(DATE);
+
+        assertThat(result.status()).isEqualTo(PhaseResult.PARTIAL);
+        assertThat(result.counts()).containsEntry("confirmed", 1).containsEntry("failed", 1);
+        assertThat(status(R1)).isEqualTo("WAITING_FOR_NAV");
+        assertThat(status(R2)).isEqualTo("CONFIRMED");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        reset(positionRepository);
+        assertThat(execution.executeTradeDate(DATE).counts()).containsEntry("confirmed", 1);
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("1500");
+    }
+
+    @Test
+    void exchangeBelowDestinationMinimum_isRejectedAndChangesNoHolding() {
+        prepareExchange(EX, "30");     // proceeds 300 < destination minimum 500
+
+        assertThat(execution.executeOrder(EX)).isEqualTo(ExecutionService.Outcome.REJECTED);
+
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isZero();
+        assertThat(remarks(EX, "REJECTED")).startsWith("FC_EX_MIN_ACTUAL");
+        assertThat(outbox("REJECTION")).isEqualTo(1);
+    }
+
+    @Test
+    void exchangeOfMoreSharesThanHeld_isRejected_withoutPartialLegs() {
+        prepareExchange(EX, "800");
+
+        assertThat(execution.executeOrder(EX)).isEqualTo(ExecutionService.Outcome.REJECTED);
+
+        assertThat(remarks(EX, "REJECTED")).startsWith("FC_SHARES_ACTUAL");
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_exchange_child_tbl")).isZero();
+    }
+
+    // ------------------------------------------------------------------ ordering across trade dates
+
+    @Test
+    void laterDateIsBlockedWith409_whileAnEarlierDateHasUnresolvedOrders() throws Exception {
+        jdbc.update("INSERT INTO FC_inbound_orders_master_tbl (reference_id, message_id, batch_id, order_type_code, dist_acc_id, security_id, trade_date, received_at, status) "
+                + "VALUES ('OLD1','MSG001','B0','P01','ACC0122',?,?,?,'WAITING_FOR_NAV')", A, PREVIOUS,
+                Timestamp.valueOf("2026-12-16 10:00:00"));
+        jdbc.update("INSERT INTO FC_inbound_orders_amount_child_tbl VALUES ('OLD1',5000,'USD')");
+
+        assertThatThrownBy(() -> execution.executeTradeDate(DATE)).isInstanceOf(PhaseBlockedException.class);
+        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isConflict());
+        mvc.perform(post("/api/phases/execute")).andExpect(MockMvcResultMatchers.status().isBadRequest());
     }
 
     // ------------------------------------------------------------------ final seed, identifiers, message_id

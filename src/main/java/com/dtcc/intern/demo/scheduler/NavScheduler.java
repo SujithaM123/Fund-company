@@ -16,7 +16,7 @@ import java.time.ZoneId;
 /**
  * Generates the day's NAV automatically at the configured market close on weekdays (default 16:00 America/New_York,
  * both configurable). Milestone 3: it only calls {@link NavService#generateNav}; pricing, confirmation and daily positions
- * are added to the scheduled workflow in later milestones. It never bootstraps missing NAV history (a security without a
+ * are added to the scheduled workflow in later milestones. It never creates missing NAV history (a security without a
  * previous trading day NAV is skipped and reported) and never overwrites a posted NAV, so restarts and reruns are safe.
  * Disabled unless fc.scheduler.enabled=true. The business date is "today" in the configured zone.
  */

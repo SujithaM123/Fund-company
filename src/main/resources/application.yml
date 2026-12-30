@@ -22,17 +22,11 @@ spring:
 
 fc:
   manual-endpoints:
-    enabled: true                     # POST /api/phases/receipt and /api/phases/nav (development/testing only)
+    enabled: true                     # POST /api/phases/receipt and /api/phases/execute (development/testing only)
   nav:
     fluctuation: 0.10                 # simulated daily NAV change range, +/-10%
-    bootstrap:                        # explicit NAV bootstrap only (POST /api/phases/nav?bootstrap=true); demo values, not real prices
-      default-price: 10               # for any active security not listed below
-      prices:                         # initial NAV by security id (final seed ISINs); never depends on row order
-        US0000000010: 10
-        US0000000028: 20
-        US0000000036: 25
   scheduler:
-    enabled: false                    # automatic NAV generation (milestone 3); off by default, manual endpoint always available
+    enabled: false                    # automatic NAV generation (milestone 3); off by default
     cron: "0 0 16 * * MON-FRI"         # 4 PM on weekdays
     zone: America/New_York            # time zone of the cron and of the business date
 

@@ -8,7 +8,7 @@ import com.dtcc.intern.demo.dto.PhaseResult;
 import com.dtcc.intern.demo.exception.GlobalExceptionHandler;
 import com.dtcc.intern.demo.exception.PhaseBlockedException;
 import com.dtcc.intern.demo.exception.ResourceNotFoundException;
-import com.dtcc.intern.demo.service.NavService;
+import com.dtcc.intern.demo.service.ExecutionService;
 import com.dtcc.intern.demo.service.QueryService;
 import com.dtcc.intern.demo.service.ReceiptProcessingService;
 import org.hamcrest.Matchers;
@@ -27,9 +27,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -43,17 +41,17 @@ class ControllerTest {
     private static final LocalDate DATE = LocalDate.of(2026, 12, 17);
 
     private ReceiptProcessingService receipt;
-    private NavService nav;
+    private ExecutionService execution;
     private QueryService query;
     private MockMvc mvc;
 
     @BeforeEach
     void setUp() {
         receipt = mock(ReceiptProcessingService.class);
-        nav = mock(NavService.class);
+        execution = mock(ExecutionService.class);
         query = mock(QueryService.class);
         mvc = MockMvcBuilders.standaloneSetup(
-                        new PhaseController(receipt, nav),
+                        new PhaseController(receipt, execution),
                         new QueryController(query))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
@@ -83,33 +81,34 @@ class ControllerTest {
     void missingOrMalformedDate_is400WithErrorBody() throws Exception {
         mvc.perform(post("/api/phases/receipt")).andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
         mvc.perform(post("/api/phases/receipt").param("date", "17-12-2026")).andExpect(status().isBadRequest());
-        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(status().isNotFound());   // later milestone
     }
 
     @Test
-    void nav_passesFluctuationSeedAndBootstrap() throws Exception {
-        when(nav.bootstrapPreviousDay(DATE)).thenReturn(new PhaseResult("NAV_BOOTSTRAP", DATE, "COMPLETED",
-                Map.of("created", 8, "alreadyExisting", 0), List.of("8 bootstrap NAV(s) created")));
-        when(nav.generateNav(eq(DATE), any(), any())).thenReturn(result("NAV", "COMPLETED"));
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17").param("bootstrap", "true")
-                .param("fluctuation", "0").param("seed", "42")).andExpect(status().isOk())
-                .andExpect(jsonPath("$.messages[1]").value("Bootstrap: 8 created, 0 already existing"));
-        verify(nav).bootstrapPreviousDay(DATE);
-        verify(nav).generateNav(DATE, new BigDecimal("0"), 42L);
+    void execute_returnsPhaseResult_andCallsTheExecutionService() throws Exception {
+        when(execution.executeTradeDate(DATE)).thenReturn(new PhaseResult("EXECUTE", DATE, "COMPLETED",
+                Map.of("confirmed", 2, "rejected", 1, "stillWaitingForNav", 0), List.of("2 confirmed, 1 rejected")));
+        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.phase").value("EXECUTE")).andExpect(jsonPath("$.counts.confirmed").value(2))
+                .andExpect(jsonPath("$.counts.rejected").value(1));
+        verify(execution).executeTradeDate(DATE);
     }
 
     @Test
-    void nav_withoutBootstrap_doesNotBootstrap() throws Exception {
-        when(nav.generateNav(eq(DATE), any(), any())).thenReturn(result("NAV", "COMPLETED"));
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17")).andExpect(status().isOk());
-        verify(nav, never()).bootstrapPreviousDay(any());
+    void execute_isBlockedWith409_whileAnEarlierDateIsUnresolved() throws Exception {
+        when(execution.executeTradeDate(DATE)).thenThrow(new PhaseBlockedException("1 order(s) on earlier trade dates are not yet CONFIRMED/REJECTED"));
+        mvc.perform(post("/api/phases/execute").param("date", "2026-12-17")).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409));
     }
 
     @Test
-    void weekendNav_is400() throws Exception {
-        when(nav.generateNav(any(), any(), any())).thenThrow(new IllegalArgumentException("2026-12-19 is not a trading day"));
-        mvc.perform(post("/api/phases/nav").param("date", "2026-12-19"))
-                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.message").value("2026-12-19 is not a trading day"));
+    void execute_requiresADate_andIsPostOnly() throws Exception {
+        mvc.perform(post("/api/phases/execute")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/phases/execute").param("date", "2026-12-17")).andExpect(status().isMethodNotAllowed());
+    }
+
+    @Test
+    void navEndpointIsGone_navIsOnlyQueriedNeverTriggeredOverHttp() throws Exception {
+        mvc.perform(post("/api/phases/nav").param("date", "2026-12-17")).andExpect(status().isNotFound());
     }
 
     @Test
@@ -223,7 +222,7 @@ class ControllerTest {
     void manualEndpointsAreRegisteredByDefault_andCanBeDisabled() {
         ApplicationContextRunner runner = new ApplicationContextRunner()
                 .withUserConfiguration(PhaseController.class)
-                .withBean(ReceiptProcessingService.class, () -> receipt).withBean(NavService.class, () -> nav);
+                .withBean(ReceiptProcessingService.class, () -> receipt).withBean(ExecutionService.class, () -> execution);
 
         runner.run(context -> assertThat(context).hasSingleBean(PhaseController.class));
         runner.withPropertyValues("fc.manual-endpoints.enabled=false")

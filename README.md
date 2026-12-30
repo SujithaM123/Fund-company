@@ -1,27 +1,55 @@
-# Fund Company Backend - Milestone 3: receipt-stage order processing, NAV simulation and scheduled NAV
+# Fund Company Backend - Milestone 4: order processing, NAV, pricing and atomic execution
 
-Spring Boot backend for the Fund Company side of FundLink, built incrementally. **This branch (`milestone-1`) contains
-only the first milestone**; the project structure is complete, and files for later milestones contain just their
-`package` declaration (see `MILESTONE-1-CHECKLIST.md`).
+Spring Boot backend for the Fund Company side of FundLink, built incrementally on the single branch `milestone-1`.
+Files of milestones that are not implemented yet contain just their `package` declaration (see
+`MILESTONE-1-CHECKLIST.md`).
 
-## Scope of this milestone
+## Scope
 
-Included: project setup, inbound order processing, Drools receipt-stage business validation for all five order types
-(P01 purchase, R01 redemption by amount, R02 redemption by shares, R03 full liquidation, E01 exchange), order status
-management, status history, and ACK / rejection records in the outbox.
+Milestone 1 - inbound order processing, Drools receipt-stage validation for all five order types (P01 purchase, R01
+redemption by amount, R02 redemption by shares, R03 full liquidation, E01 exchange), order status history, ACK and
+rejection records in the outbox. A valid order stops at `WAITING_FOR_NAV`.
 
-A valid order **stops at `WAITING_FOR_NAV`**. Orders are read from PostgreSQL (inserted by the seed or manually);
-every outgoing message is stored in the outbox as `PENDING` and never sent.
+Milestones 2 and 3 - NAV generation (previous trading day NAV x (1 + random change within +/-fluctuation)), the
+automatic 4 PM scheduler, NAV retrieval.
 
-Not in this milestone: NAV generation, pricing, order execution, positions, daily positions, reconciliation, the
-scheduler (disabled and absent), ActiveMQ, webhooks.
+Milestone 4 (this milestone) - pricing, final post-NAV validation and atomic execution:
 
-Order lifecycle used here: `RECEIVED` -> `VALIDATED` -> `WAITING_FOR_NAV`, or `RECEIVED` -> `REJECTED`.
-Receipt-stage rules: valid order type, no already-confirmed duplicate, distributor account and security exist and are
-active, the child row matches the order type, positive amount/shares, order currency equals security currency, purchase
-amount meets the minimum investment, exchange destination exists, differs from the source, same fund family and
-currency. Holdings-based checks belong to the post-NAV stage and arrive with the execution milestone, so for example
-the seed exchange order `...006` is accepted here and only rejected later.
+* `PricingService` prices all five order types with `BigDecimal` (see "Pricing and rounding").
+* `ExecutionService` runs every order in **one database transaction**: it locks the order row (`SELECT ... FOR UPDATE`)
+  and the affected position rows (in account, security order), prices the order, validates it with Drools **against the
+  locked actual holdings**, then writes status history, the confirmed order (and the exchange child), every position
+  change and the confirmation outbox record together.
+* A business failure (for example insufficient holdings) stores `REJECTED`, history and a rejection outbox record and
+  changes no holding. A missing NAV is never a rejection: the order stays `WAITING_FOR_NAV`. A technical failure rolls
+  the whole order back (both exchange legs) and leaves it `WAITING_FOR_NAV`, so it can be retried.
+* `POST /api/phases/execute?date=...` triggers execution manually. The scheduler still only generates NAV.
+
+Initial NAV values are managed with SQL (there is no NAV bootstrap and no NAV trigger endpoint any more).
+Not implemented yet: daily positions, reconciliation, ActiveMQ, webhooks. Every outgoing message is stored in the outbox
+as `PENDING` and never sent.
+
+Order lifecycle: `RECEIVED` -> `VALIDATED` -> `WAITING_FOR_NAV` -> `PRICED` -> `CONFIRMED`, or `REJECTED` at the receipt
+stage or at the final stage. Receipt-stage rules: valid order type, no already-confirmed duplicate, distributor account
+and security exist and are active, the child row matches the order type, positive amount/shares, order currency equals
+security currency, purchase amount meets the minimum investment, exchange destination exists, differs from the source,
+same fund family and currency. Final-stage rules (Drools, after the NAV exists and under the position lock): requested
+shares/value do not exceed actual holdings, full liquidation needs non-zero holdings, units and amount do not round to
+zero, an exchange meets the destination minimum investment.
+
+## Pricing and rounding
+
+Scales: NAV 6, units 8, amount 4.
+
+| Order | Units | Amount |
+|---|---|---|
+| P01 purchase | amount / NAV, rounded **DOWN** | the amount |
+| R01 redemption by amount | amount / NAV, rounded **HALF_UP** | the amount |
+| R02 redemption by shares | the shares | shares x NAV, HALF_UP |
+| R03 full liquidation | all actual holdings | holdings x NAV, HALF_UP |
+| E01 exchange | source: the shares; destination: proceeds / destination NAV, rounded **DOWN** | proceeds = shares x source NAV, HALF_UP |
+
+Both legs of an exchange (source debit, destination credit) are applied in the same transaction.
 
 ## Stack
 
@@ -36,7 +64,7 @@ the seed exchange order `...006` is accepted here and only rejected later.
 | springdoc-openapi | 3.0.3 |
 
 Package: `com.dtcc.intern.demo` (`controller`, `service`, `repository`, `entity`, `dto`, `config`, `exception`;
-`scheduler` is a later milestone). Rules: `src/main/resources/rules/`.
+`scheduler`). Rules: `src/main/resources/rules/`.
 
 ## Database
 
@@ -56,9 +84,8 @@ stored in `trade_date`, never derived from the reference).
 | `FC_DB_URL` | JDBC URL, e.g. `jdbc:postgresql://localhost:5432/<database>` |
 | `FC_DB_USER` | database user |
 | `FC_DB_PASSWORD` | database password |
-| `fc.manual-endpoints.enabled` | property, default `true`: registers `POST /api/phases/receipt` and `POST /api/phases/nav` |
+| `fc.manual-endpoints.enabled` | property, default `true`: registers `POST /api/phases/receipt` and `POST /api/phases/execute` |
 | `fc.nav.fluctuation` | property, default `0.10`: NAV = previous trading day NAV x (1 + f), f random in [-0.10, +0.10] |
-| `fc.nav.bootstrap.prices.<securityId>` / `default-price` | property: initial NAV used only by the explicit bootstrap, by security id |
 | `fc.scheduler.enabled` | property, default `false`: enables the automatic NAV scheduler |
 | `fc.scheduler.cron` | property, default `0 0 16 * * MON-FRI` (4 PM on weekdays) |
 | `fc.scheduler.zone` | property, default `America/New_York`: zone of the cron and of the business date |
@@ -75,12 +102,12 @@ Swagger UI: `http://localhost:8080/swagger-ui/index.html`
 
 ## Endpoints
 
-Manual testing triggers (registered while `fc.manual-endpoints.enabled=true`; the 4 PM scheduler needs no endpoint):
+Manual testing triggers (registered while `fc.manual-endpoints.enabled=true`). NAV has no trigger: the 4 PM scheduler generates it and `GET /api/query/nav` reads it:
 
 | Endpoint | Required | Optional | Result |
 |---|---|---|---|
 | `POST /api/phases/receipt` | `date` | - | `PhaseResult`: receipt-validate every `RECEIVED` order of the trade date |
-| `POST /api/phases/nav` | `date` | `bootstrap`, `fluctuation`, `seed` (simulation/testing controls; defaults come from configuration) | `PhaseResult`: one NAV per active security from the previous trading day's NAV; never overwrites; `bootstrap=true` first creates the previous day's demo NAV from `fc.nav.bootstrap.*` and reports its counts in `messages` |
+| `POST /api/phases/execute` | `date` | - | `PhaseResult` (`counts`: `confirmed`, `rejected`, `stillWaitingForNav`, `skipped`, `failed`): price, finally validate and atomically execute every `WAITING_FOR_NAV` order of the trade date in `received_at` order. 409 while an earlier trade date still has unresolved orders |
 
 Read-only queries (paging defaults: `page=0`, `size=50`, size 1-200):
 
@@ -96,34 +123,29 @@ Read-only queries (paging defaults: `page=0`, `size=50`, size 1-200):
 Status codes: 200 success, 400 invalid input, 404 record not found, 409 processing conflict or incomplete prerequisite
 (`PhaseBlockedException`), 500 unexpected technical failure (logged internally; the response carries a safe, generic
 message). Every other `/api/phases/*`, `/api/recon` and query endpoint is a later milestone and returns 404. Generating NAV
-does not change any order: pricing and execution of `WAITING_FOR_NAV` orders arrive with the execution milestone.
+does not change any order; orders are priced and executed only by `POST /api/phases/execute`.
 
 ## Scheduled NAV generation
 
 With `fc.scheduler.enabled=true`, `NavScheduler` calls `NavService.generateNav` for today's date (in `fc.scheduler.zone`) at
-`fc.scheduler.cron`. It only generates NAV: nothing is priced, confirmed or executed, and daily positions are not created.
-It uses the same logic as the manual endpoint (previous trading day NAV x (1 + random change within +/-`fc.nav.fluctuation`)),
-never overwrites a posted NAV, and never bootstraps missing history: a security with no previous trading day NAV is skipped
-and logged. A failed run is logged and can be repeated safely, by the next scheduled run or manually with
-`POST /api/phases/nav`, which stays available for testing. The scheduler is off by default.
+`fc.scheduler.cron`. It only generates NAV: nothing is priced, confirmed or executed, and daily positions are not created
+(execution is triggered with `POST /api/phases/execute` for now). NAV = previous trading day NAV x (1 + random change within
++/-`fc.nav.fluctuation`); it never overwrites a posted NAV and never creates missing history: a security with no previous
+trading day NAV is skipped and logged. **Load the initial NAV rows with SQL** (see `MILESTONE-4-CHECKLIST.md`). A failed run
+is logged and can be repeated safely by the next scheduled run. The scheduler is off by default.
 
 ## Swagger verification
 
-Against a database prepared with the seed:
+Against a disposable database prepared with the seed, plus the NAV rows of `MILESTONE-4-CHECKLIST.md` (SQL):
 
 1. `POST /api/phases/receipt?date=2026-12-17` -> `validated: 6`, `rejected: 0`.
-2. `GET /api/query/orders?date=2026-12-17&status=WAITING_FOR_NAV` -> 6 orders. `GET /api/query/orders/20261221000000006` -> that one order (`E01`, destination `US0000000028`, 30 shares).
-3. `GET /api/query/orders/20261221000000006/history` -> `RECEIVED`, `VALIDATED`, `WAITING_FOR_NAV`.
-4. `GET /api/query/outbox?messageType=ACK` -> 6 rows, all `PENDING`.
-5. `GET /api/query/inbox?messageType=ORDER_BATCH` -> `MSG001` `PROCESSED`, `orderStatusCounts.WAITING_FOR_NAV = 6`.
-6. Repeat step 1 -> `validated: 0` (idempotent).
+2. `POST /api/phases/execute?date=2026-12-17` -> `confirmed: 5`, `rejected: 1`, `stillWaitingForNav: 0`.
+3. `GET /api/query/orders?date=2026-12-17&status=CONFIRMED` -> 5 orders; `status=REJECTED` -> `20261221000000006` (exchange, rejected with `FC_SHARES_ACTUAL` because the liquidation of `...005` emptied the holding first).
+4. `GET /api/query/orders/20261221000000001/history` -> `RECEIVED`, `VALIDATED`, `WAITING_FOR_NAV`, `PRICED`, `CONFIRMED`.
+5. `GET /api/query/outbox?messageType=CONFIRMATION` -> 5 `PENDING` rows; `messageType=REJECTION` -> 1.
+6. Repeat step 2 -> `confirmed: 0`, `rejected: 0` (duplicate execution changes nothing).
 
-7. `POST /api/phases/nav?date=2026-12-17` (no NAV history yet) -> `generated: 0`, `skippedMissingPreviousNav: 8`; nothing is bootstrapped automatically.
-8. `POST /api/phases/nav?date=2026-12-17&bootstrap=true&seed=42` -> `generated: 8`, `messages[1]` = `Bootstrap: 8 created, 0 already existing`.
-9. `GET /api/query/nav?date=2026-12-17` -> 8 rows; add `&securityId=US0000000028` -> 1 row. Repeat step 8 without bootstrap -> `generated: 0`, `alreadyExisting: 8` (no overwrite).
-
-Step 1 changes rows. To repeat the demonstration, reset the six orders to `RECEIVED` and delete their history and outbox
-rows in a disposable database.
+The complete step list with expected database results is in `MILESTONE-4-CHECKLIST.md`.
 
 ## Tests
 

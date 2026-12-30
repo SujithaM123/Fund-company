@@ -1,6 +1,5 @@
 package com.dtcc.intern.demo.service;
 
-import com.dtcc.intern.demo.config.NavBootstrapProperties;
 import com.dtcc.intern.demo.dto.PhaseResult;
 import com.dtcc.intern.demo.entity.Nav;
 import com.dtcc.intern.demo.entity.Security;
@@ -34,12 +33,9 @@ public class NavService {
     private final NavRepository navRepository;
     private final MasterDataRepository masterDataRepository;
     private final BigDecimal defaultFluctuation;
-    private final NavBootstrapProperties bootstrapPrices;
 
     public NavService(NavRepository navRepository, MasterDataRepository masterDataRepository,
-                      @Value("${fc.nav.fluctuation:0.10}") BigDecimal defaultFluctuation,
-                      NavBootstrapProperties bootstrapPrices) {
-        this.bootstrapPrices = bootstrapPrices;
+                      @Value("${fc.nav.fluctuation:0.10}") BigDecimal defaultFluctuation) {
         this.navRepository = navRepository;
         this.masterDataRepository = masterDataRepository;
         this.defaultFluctuation = defaultFluctuation;
@@ -60,28 +56,6 @@ public class NavService {
 
     public Optional<Nav> findNav(String securityId, LocalDate date) {
         return navRepository.findNav(securityId, date);
-    }
-
-    /**
-     * Explicit manual operation: creates the previous trading day's demo NAV for each active
-     * security that has none. Never overwrites an existing NAV; the scheduler never calls this.
-     */
-    public PhaseResult bootstrapPreviousDay(LocalDate currentDate) {
-        requireTradingDay(currentDate);
-        LocalDate previousDate = previousTradingDay(currentDate);
-        int created = 0;
-        int existing = 0;
-        for (Security security : masterDataRepository.findAllActiveSecurities()) {
-            BigDecimal price = bootstrapPrices.priceFor(security.securityId());
-            if (navRepository.insertIfAbsent(security.securityId(), previousDate, price.setScale(NAV_SCALE, RoundingMode.HALF_UP))) {
-                created++;
-            } else {
-                existing++;
-            }
-        }
-        return new PhaseResult("NAV_BOOTSTRAP", currentDate, PhaseResult.COMPLETED,
-                Map.of("created", created, "alreadyExisting", existing),
-                List.of(created + " bootstrap NAV(s) created for previous trading day " + previousDate));
     }
 
     /**

@@ -49,10 +49,9 @@ class NavSchedulerTest {
     }
 
     @Test
-    void neverBootstrapsMissingNavHistory_andCallsNothingElse() {
+    void callsOnlyNavGeneration_andNothingElse() {
         NavService service = navServiceReturningCompleted();
         schedulerAt("2026-12-17T21:00:00Z", service).run();
-        verify(service, never()).bootstrapPreviousDay(any());
         verify(service).generateNav(any(), any(), any());
         verifyNoMoreInteractions(service);
     }
@@ -105,7 +104,6 @@ class NavSchedulerTest {
         when(service.generateNav(any(), any(), any())).thenReturn(new PhaseResult("NAV", LocalDate.of(2026, 12, 17), PhaseResult.COMPLETED,
                 Map.of("generated", 7, "skippedMissingPreviousNav", 1), List.of("7 NAV(s) generated", "Skipped S9: no NAV for previous trading day")));
         schedulerAt("2026-12-17T21:00:00Z", service).run();
-        verify(service, never()).bootstrapPreviousDay(any());
     }
 
     @Test
