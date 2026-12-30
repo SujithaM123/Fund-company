@@ -12,11 +12,11 @@ Main (`src/main/java/com/dtcc/intern/demo/`):
 - `repository/PositionRepository.java` - paged `search`/`findPage`
 - `dto/ConfirmationResponse.java` - now also carries `tradeDate`, `distAccId`, `securityId`
 - `dto/PositionResponse.java` - was an empty stub, now the holding DTO
-- `config/OpenApiConfig.java` (description text only), `src/main/resources/application.yml` (a comment only), `README.md`
+- `config/OpenApiConfig.java` (description text only), `src/main/resources/application.properties` (replaces `application.yml`, same values), `README.md`
 
 Tests (`src/test/java/com/dtcc/intern/demo/`): `ApplicationWiringTest.java`, `PostgresWorkflowTest.java` (48 tests), `scheduler/NavSchedulerTest.java` (14).
 
-New: this file. Removed: none.
+New: `src/main/resources/application.properties`, this file. Removed: `src/main/resources/application.yml` (delete it in the office project; having both is confusing).
 
 ## Behaviour
 - 4 PM run (`fc.scheduler.enabled=true`): (1) generate NAV, (2) only if (1) returned normally, execute the day's `WAITING_FOR_NAV` orders with the existing `ExecutionService` (no pricing or position logic is duplicated).
