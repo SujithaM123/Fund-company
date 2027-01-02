@@ -6,6 +6,7 @@ import com.dtcc.intern.demo.scheduler.NavScheduler;
 import com.dtcc.intern.demo.repository.PositionRepository;
 import com.dtcc.intern.demo.service.ExecutionService;
 import com.dtcc.intern.demo.service.NavService;
+import com.dtcc.intern.demo.service.PositionService;
 import com.dtcc.intern.demo.service.ReceiptProcessingService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -106,6 +107,8 @@ class PostgresWorkflowTest {
     private NavService navService;
     @Autowired
     private ExecutionService execution;
+    @Autowired
+    private PositionService positionService;
     @MockitoSpyBean
     private PositionRepository positionRepository;
 
@@ -1212,5 +1215,193 @@ class PostgresWorkflowTest {
         for (String p : jdbc.queryForList("SELECT payload FROM FC_message_outbox_tbl WHERE message_type='CONFIRMATION'", String.class)) {
             assertThat(p).contains("\"nav\":").contains("\"units\":").contains("\"amount\":").doesNotContain(":null");
         }
+    }
+
+    // ------------------------------------------------------------------ Stage 2: daily positions (fund/security level)
+
+    // The final seed already holds the baseline daily rows of 2026-12-16 (A 650, B 200, C 0), matching the seeded holdings.
+
+    private BigDecimal daily(LocalDate date, String securityId, String column) {
+        List<BigDecimal> rows = jdbc.queryForList("SELECT " + column + " FROM FC_position_daily_position_tbl WHERE security_id=? AND business_date=?",
+                BigDecimal.class, securityId, date);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private void assertDailyEqualsMasterTotals(LocalDate date) {
+        for (String sec : List.of(A, B, C)) {
+            BigDecimal total = jdbc.queryForObject("SELECT COALESCE(SUM(current_units),0) FROM FC_position_master_tbl WHERE security_id=?", BigDecimal.class, sec);
+            assertThat(daily(date, sec, "closing_units")).as("closing " + sec).isEqualByComparingTo(total);
+        }
+    }
+
+    @Test
+    void dailyPositions_seedScenario_openingBuySellClosing_rejectedOrderIgnored_andMatchesPositionMaster() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);                                    // R1-R5 confirmed, R6 (exchange) rejected
+
+        PhaseResult result = positionService.generateDailyPositions(DATE, true);
+
+        assertThat(result.counts()).containsEntry("generated", SECURITIES);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", DATE)).isEqualTo(SECURITIES);
+        // A: opening 650 + purchase 1000 (R1) - redemptions 120 (R3) and 30 (R5) = 1500
+        assertThat(daily(DATE, A, "opening_units")).isEqualByComparingTo("650");
+        assertThat(daily(DATE, A, "buy_units")).isEqualByComparingTo("1000");
+        assertThat(daily(DATE, A, "sell_units")).isEqualByComparingTo("150");
+        assertThat(daily(DATE, A, "closing_units")).isEqualByComparingTo("1500");
+        // B: the rejected exchange contributes nothing; only the 75.5-share redemption counts
+        assertThat(daily(DATE, B, "opening_units")).isEqualByComparingTo("200");
+        assertThat(daily(DATE, B, "buy_units")).isEqualByComparingTo("0");
+        assertThat(daily(DATE, B, "sell_units")).isEqualByComparingTo("75.5");
+        assertThat(daily(DATE, B, "closing_units")).isEqualByComparingTo("124.5");
+        // C: new position created by R2
+        assertThat(daily(DATE, C, "opening_units")).isEqualByComparingTo("0");
+        assertThat(daily(DATE, C, "buy_units")).isEqualByComparingTo("200");
+        assertThat(daily(DATE, C, "closing_units")).isEqualByComparingTo("200");
+        assertDailyEqualsMasterTotals(DATE);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE closing_units <> opening_units + buy_units - sell_units")).isZero();
+    }
+
+    @Test
+    void dailyPositions_rerun_isIdempotent_andCreatesNoDuplicates() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        positionService.generateDailyPositions(DATE, true);
+        List<String> first = jdbc.queryForList("SELECT security_id||'|'||opening_units||'|'||buy_units||'|'||sell_units||'|'||closing_units "
+                + "FROM FC_position_daily_position_tbl WHERE business_date=? ORDER BY 1", String.class, DATE);
+
+        positionService.generateDailyPositions(DATE, true);
+        execution.executeTradeDate(DATE);                                    // a duplicate execution changes nothing either
+        positionService.generateDailyPositions(DATE, true);
+
+        assertThat(jdbc.queryForList("SELECT security_id||'|'||opening_units||'|'||buy_units||'|'||sell_units||'|'||closing_units "
+                + "FROM FC_position_daily_position_tbl WHERE business_date=? ORDER BY 1", String.class, DATE)).isEqualTo(first);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", DATE)).isEqualTo(SECURITIES);
+        assertThat(count("SELECT COUNT(*) FROM FC_confirmed_orders_master_tbl")).isEqualTo(5);
+    }
+
+    @Test
+    void dailyPositions_exchange_countsSourceAsSell_andDestinationAsBuy() {
+        clearSeedOrders();
+        initialNav(DATE);
+        order(EX, "E01", "ACC0122", A, B, "60", 1);                          // 60 x 10 = 600 -> 600 / 20 = 30 units of B
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        positionService.generateDailyPositions(DATE, true);
+
+        assertThat(daily(DATE, A, "sell_units")).isEqualByComparingTo("60");
+        assertThat(daily(DATE, A, "buy_units")).isEqualByComparingTo("0");
+        assertThat(daily(DATE, A, "closing_units")).isEqualByComparingTo("590");
+        assertThat(daily(DATE, B, "buy_units")).isEqualByComparingTo("30");
+        assertThat(daily(DATE, B, "sell_units")).isEqualByComparingTo("0");
+        assertThat(daily(DATE, B, "closing_units")).isEqualByComparingTo("230");
+        assertDailyEqualsMasterTotals(DATE);
+    }
+
+    @Test
+    void dailyPositions_multipleOrdersOnTheSameSecurity_areSummed() {
+        clearSeedOrders();
+        initialNav(DATE);
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);                    // +1000
+        order(R2, "P01", "ACC0576", A, "5000", null, 2);                     // +500
+        order(R3, "R01", "ACC0122", A, "1000", null, 3);                     // -100
+        order(R4, "R02", "ACC0576", A, "20", null, 4);                       // -20
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        positionService.generateDailyPositions(DATE, true);
+
+        assertThat(daily(DATE, A, "buy_units")).isEqualByComparingTo("1500");
+        assertThat(daily(DATE, A, "sell_units")).isEqualByComparingTo("120");
+        assertThat(daily(DATE, A, "closing_units")).isEqualByComparingTo("2030");
+        assertDailyEqualsMasterTotals(DATE);
+    }
+
+    @Test
+    void dailyPositions_nextDayOpensWithThePreviousClosing() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        positionService.generateDailyPositions(DATE, true);
+
+        LocalDate friday = LocalDate.of(2026, 12, 18);
+        positionService.generateDailyPositions(friday, true);                // no orders that day
+
+        assertThat(daily(friday, A, "opening_units")).isEqualByComparingTo("1500");
+        assertThat(daily(friday, A, "closing_units")).isEqualByComparingTo("1500");
+        assertThat(daily(friday, A, "buy_units")).isEqualByComparingTo("0");
+        assertThat(daily(friday, B, "closing_units")).isEqualByComparingTo("124.5");
+    }
+
+    @Test
+    void dailyPositions_areBlocked_untilInputIsCompleteAndEveryOrderIsTerminal_andWriteNothing() {
+        receipt.processTradeDate(DATE);                                      // six orders WAITING_FOR_NAV, no NAV yet
+
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, false)).isInstanceOf(PhaseBlockedException.class)
+                .hasMessageContaining("completeness");
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class)
+                .hasMessageContaining("not yet CONFIRMED/REJECTED");
+        assertThatThrownBy(() -> positionService.generateDailyPositions(LocalDate.of(2026, 12, 18), true)).isInstanceOf(PhaseBlockedException.class);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date >= ?", DATE)).isZero();
+    }
+
+    @Test
+    void dailyPositions_withoutABaseline_areBlockedWhileHoldingsExist() {
+        jdbc.update("DELETE FROM FC_position_daily_position_tbl");
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class)
+                .hasMessageContaining("baseline");
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl")).isZero();
+    }
+
+    @Test
+    void exchangeRollback_leavesNoPositionChange_blocksDaily_andRecoversOnRetry() {
+        clearSeedOrders();
+        initialNav(DATE);
+        order(EX, "E01", "ACC0122", A, B, "60", 1);
+        receipt.processTradeDate(DATE);
+        org.mockito.Mockito.doCallRealMethod().doThrow(new IllegalStateException("destination leg failed")).doCallRealMethod()
+                .when(positionRepository).applyDelta(any(), any(), any());
+
+        PhaseResult failed = execution.executeTradeDate(DATE);               // source debit applied, destination credit fails -> whole order rolls back
+
+        assertThat(failed.counts()).containsEntry("failed", 1).containsEntry("confirmed", 0);
+        assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
+        assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
+        assertThat(status(EX)).isEqualTo("WAITING_FOR_NAV");
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", DATE)).isZero();
+
+        org.mockito.Mockito.reset(positionRepository);
+        assertThat(execution.executeTradeDate(DATE).counts()).containsEntry("confirmed", 1);
+        positionService.generateDailyPositions(DATE, true);
+        assertThat(daily(DATE, A, "closing_units")).isEqualByComparingTo("590");
+        assertThat(daily(DATE, B, "closing_units")).isEqualByComparingTo("230");
+        assertDailyEqualsMasterTotals(DATE);
+    }
+
+    @Test
+    void dailyEndpoints_generateAndQueryThePositions() throws Exception {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isConflict());
+        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17").param("inputComplete", "true"))
+                .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.phase").value("DAILY"))
+                .andExpect(jsonPath("$.counts.generated").value(SECURITIES));
+
+        mvc.perform(get("/api/query/positions/daily").param("date", "2026-12-17").param("securityId", A))
+                .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.items[0].securityId").value(A)).andExpect(jsonPath("$.items[0].businessDate").value("2026-12-17"))
+                .andExpect(jsonPath("$.items[0].openingUnits").value(650.0)).andExpect(jsonPath("$.items[0].buyUnits").value(1000.0))
+                .andExpect(jsonPath("$.items[0].sellUnits").value(150.0)).andExpect(jsonPath("$.items[0].closingUnits").value(1500.0));
+        mvc.perform(get("/api/query/positions/daily").param("date", "2026-12-17")).andExpect(jsonPath("$.totalElements").value(SECURITIES));
+        mvc.perform(get("/api/query/positions/daily").param("size", "3").param("page", "1")).andExpect(jsonPath("$.items.length()").value(3));
+        mvc.perform(get("/api/query/positions/daily").param("date", "2026-12-25")).andExpect(jsonPath("$.totalElements").value(0));
     }
 }

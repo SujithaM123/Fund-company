@@ -1,6 +1,7 @@
 package com.dtcc.intern.demo.service;
 
 import com.dtcc.intern.demo.dto.ConfirmationResponse;
+import com.dtcc.intern.demo.dto.DailyPositionResponse;
 import com.dtcc.intern.demo.dto.InboxResponse;
 import com.dtcc.intern.demo.dto.NavResponse;
 import com.dtcc.intern.demo.dto.OrderResponse;
@@ -88,6 +89,12 @@ public class QueryService {
     public PageResponse<PositionResponse> positions(String distAccId, String securityId, int page, int size) {
         checkPaging(page, size);
         return positionRepository.findPage(distAccId, securityId, page, size).map(PositionResponse::from);
+    }
+
+    /** Fund-level daily positions; both filters optional, newest business date first. */
+    public PageResponse<DailyPositionResponse> dailyPositions(LocalDate date, String securityId, int page, int size) {
+        checkPaging(page, size);
+        return positionRepository.findDailyPage(date, securityId, page, size).map(DailyPositionResponse::from);
     }
 
     private InboundOrderMaster requireOrder(String referenceId) {

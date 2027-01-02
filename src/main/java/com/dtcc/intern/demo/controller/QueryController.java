@@ -1,6 +1,7 @@
 package com.dtcc.intern.demo.controller;
 
 import com.dtcc.intern.demo.dto.ConfirmationResponse;
+import com.dtcc.intern.demo.dto.DailyPositionResponse;
 import com.dtcc.intern.demo.dto.InboxResponse;
 import com.dtcc.intern.demo.dto.NavResponse;
 import com.dtcc.intern.demo.dto.OrderResponse;
@@ -72,6 +73,15 @@ public class QueryController {
                                                     @RequestParam(defaultValue = "0") int page,
                                                     @RequestParam(defaultValue = "50") int size) {
         return queryService.positions(distAccId, securityId, page, size);
+    }
+
+    @GetMapping("/positions/daily")
+    @Operation(summary = "Fund-level daily positions per security (opening, buy, sell, closing); optional business date and securityId, paginated")
+    public PageResponse<DailyPositionResponse> dailyPositions(@RequestParam(required = false) @DateTimeFormat(pattern = DATE) LocalDate date,
+                                                              @RequestParam(required = false) String securityId,
+                                                              @RequestParam(defaultValue = "0") int page,
+                                                              @RequestParam(defaultValue = "50") int size) {
+        return queryService.dailyPositions(date, securityId, page, size);
     }
 
     @GetMapping("/nav")

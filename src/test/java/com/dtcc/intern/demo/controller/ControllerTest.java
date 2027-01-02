@@ -9,6 +9,7 @@ import com.dtcc.intern.demo.exception.GlobalExceptionHandler;
 import com.dtcc.intern.demo.exception.PhaseBlockedException;
 import com.dtcc.intern.demo.exception.ResourceNotFoundException;
 import com.dtcc.intern.demo.service.ExecutionService;
+import com.dtcc.intern.demo.service.PositionService;
 import com.dtcc.intern.demo.service.QueryService;
 import com.dtcc.intern.demo.service.ReceiptProcessingService;
 import org.hamcrest.Matchers;
@@ -42,6 +43,7 @@ class ControllerTest {
 
     private ReceiptProcessingService receipt;
     private ExecutionService execution;
+    private PositionService positions;
     private QueryService query;
     private MockMvc mvc;
 
@@ -49,9 +51,10 @@ class ControllerTest {
     void setUp() {
         receipt = mock(ReceiptProcessingService.class);
         execution = mock(ExecutionService.class);
+        positions = mock(PositionService.class);
         query = mock(QueryService.class);
         mvc = MockMvcBuilders.standaloneSetup(
-                        new PhaseController(receipt, execution),
+                        new PhaseController(receipt, execution, positions),
                         new QueryController(query))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
@@ -222,10 +225,31 @@ class ControllerTest {
     void manualEndpointsAreRegisteredByDefault_andCanBeDisabled() {
         ApplicationContextRunner runner = new ApplicationContextRunner()
                 .withUserConfiguration(PhaseController.class)
-                .withBean(ReceiptProcessingService.class, () -> receipt).withBean(ExecutionService.class, () -> execution);
+                .withBean(ReceiptProcessingService.class, () -> receipt).withBean(ExecutionService.class, () -> execution)
+                .withBean(PositionService.class, () -> positions);
 
         runner.run(context -> assertThat(context).hasSingleBean(PhaseController.class));
         runner.withPropertyValues("fc.manual-endpoints.enabled=false")
                 .run(context -> assertThat(context).doesNotHaveBean(PhaseController.class));
+    }
+
+    @Test
+    void daily_passesInputCompleteFlag_andIsBlockedWithout() throws Exception {
+        when(positions.generateDailyPositions(DATE, true)).thenReturn(result("DAILY", "COMPLETED"));
+        when(positions.generateDailyPositions(DATE, false)).thenThrow(new com.dtcc.intern.demo.exception.PhaseBlockedException("completeness not confirmed"));
+        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17").param("inputComplete", "true")).andExpect(status().isOk());
+        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17")).andExpect(status().isConflict());
+        mvc.perform(post("/api/phases/daily")).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/phases/daily").param("date", "2026-12-17")).andExpect(status().isMethodNotAllowed());
+    }
+
+    @Test
+    void dailyPositionsQuery_bindsFilters_andRejectsBadPaging() throws Exception {
+        when(query.dailyPositions(any(), any(), anyInt(), anyInt())).thenReturn(PageResponse.of(List.of(), 0, 50, 0));
+        mvc.perform(get("/api/query/positions/daily").param("date", "2026-12-17").param("securityId", "S1")).andExpect(status().isOk());
+        org.mockito.Mockito.verify(query).dailyPositions(DATE, "S1", 0, 50);
+        when(query.dailyPositions(any(), any(), org.mockito.ArgumentMatchers.eq(0), org.mockito.ArgumentMatchers.eq(0)))
+                .thenThrow(new IllegalArgumentException("bad paging"));
+        mvc.perform(get("/api/query/positions/daily").param("size", "0")).andExpect(status().isBadRequest());
     }
 }

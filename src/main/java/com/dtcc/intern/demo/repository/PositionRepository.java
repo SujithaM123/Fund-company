@@ -1,6 +1,7 @@
 package com.dtcc.intern.demo.repository;
 
 import com.dtcc.intern.demo.dto.PageResponse;
+import com.dtcc.intern.demo.entity.DailyPosition;
 import com.dtcc.intern.demo.entity.PositionMaster;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
@@ -13,6 +14,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Optional;
 
@@ -72,5 +74,43 @@ public interface PositionRepository extends JpaRepository<PositionMaster, String
 
     default PageResponse<PositionMaster> findPage(String distAccId, String securityId, int page, int size) {
         return Paging.toResponse(search(Paging.blankToNull(distAccId), Paging.blankToNull(securityId), Paging.of(page, size)), page, size);
+    }
+
+    @Query("select sum(p.currentUnits) from PositionMaster p where p.securityId = :securityId")
+    BigDecimal sumUnits(@Param("securityId") String securityId);
+
+    default BigDecimal sumCurrentUnitsBySecurity(String securityId) {
+        return Paging.orZero(sumUnits(securityId));
+    }
+
+    @Query("select d from DailyPosition d where d.securityId = :securityId and d.businessDate = :businessDate")
+    Optional<DailyPosition> findDailyPosition(@Param("securityId") String securityId, @Param("businessDate") LocalDate businessDate);
+
+    @Query(value = "select d from DailyPosition d where (cast(:businessDate as LocalDate) is null or d.businessDate = :businessDate) "
+            + "and (:securityId is null or d.securityId = :securityId) order by d.businessDate desc, d.securityId",
+            countQuery = "select count(d) from DailyPosition d where (cast(:businessDate as LocalDate) is null or d.businessDate = :businessDate) "
+                    + "and (:securityId is null or d.securityId = :securityId)")
+    Page<DailyPosition> searchDaily(@Param("businessDate") LocalDate businessDate, @Param("securityId") String securityId, Pageable pageable);
+
+    default PageResponse<DailyPosition> findDailyPage(LocalDate businessDate, String securityId, int page, int size) {
+        return Paging.toResponse(searchDaily(businessDate, Paging.blankToNull(securityId), Paging.of(page, size)), page, size);
+    }
+
+    /** Idempotent by (security_id, business_date): a repeat run replaces the existing row instead of duplicating it. */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = "INSERT INTO fc_position_daily_position_tbl (security_id, business_date, opening_units, buy_units, sell_units, "
+            + "closing_units, generated_at) VALUES (:securityId, :businessDate, :opening, :buy, :sell, :closing, :now) "
+            + "ON CONFLICT (security_id, business_date) DO UPDATE SET opening_units = EXCLUDED.opening_units, "
+            + "buy_units = EXCLUDED.buy_units, sell_units = EXCLUDED.sell_units, closing_units = EXCLUDED.closing_units, "
+            + "generated_at = EXCLUDED.generated_at",
+            nativeQuery = true)
+    int upsertDaily(@Param("securityId") String securityId, @Param("businessDate") LocalDate businessDate,
+                    @Param("opening") BigDecimal opening, @Param("buy") BigDecimal buy, @Param("sell") BigDecimal sell,
+                    @Param("closing") BigDecimal closing, @Param("now") LocalDateTime now);
+
+    default void upsertDailyPosition(String securityId, LocalDate businessDate, BigDecimal opening, BigDecimal buy,
+                                     BigDecimal sell, BigDecimal closing) {
+        upsertDaily(securityId, businessDate, opening, buy, sell, closing, LocalDateTime.now());
     }
 }
