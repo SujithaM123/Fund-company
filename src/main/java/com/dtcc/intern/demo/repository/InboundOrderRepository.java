@@ -73,6 +73,12 @@ public interface InboundOrderRepository extends JpaRepository<InboundOrderMaster
     @Query("update InboundOrderMaster m set m.status = :status where m.referenceId = :referenceId")
     void updateStatus(@Param("referenceId") String referenceId, @Param("status") String status);
 
+    /** Moves an order to another trade date (same flush/clear discipline as the status update). */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update InboundOrderMaster m set m.tradeDate = :tradeDate where m.referenceId = :referenceId")
+    void updateTradeDate(@Param("referenceId") String referenceId, @Param("tradeDate") LocalDate tradeDate);
+
     String ORDER_RESPONSE = "select new com.dtcc.intern.demo.dto.OrderResponse(m.referenceId, m.messageId, m.batchId, m.orderTypeCode, "
             + "m.distAccId, m.securityId, m.tradeDate, m.receivedAt, m.status, a.amount, a.currencyCode, "
             + "coalesce(s.shares, e.shares), e.destinationSecurityId) "

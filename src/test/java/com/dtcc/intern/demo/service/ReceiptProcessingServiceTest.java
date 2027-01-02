@@ -37,6 +37,7 @@ class ReceiptProcessingServiceTest {
     private MessageInboxRepository inboxRepository;
     private ReceiptValidationService validation;
     private OutboxService outbox;
+    private TradeDateAssignmentService assignment;
     private RecordingTransactionManager txManager;
     private ReceiptProcessingService service;
 
@@ -47,8 +48,10 @@ class ReceiptProcessingServiceTest {
         inboxRepository = mock(MessageInboxRepository.class);
         validation = mock(ReceiptValidationService.class);
         outbox = mock(OutboxService.class);
+        assignment = mock(TradeDateAssignmentService.class);
+        when(assignment.assign(any())).thenAnswer(i -> ((InboundOrderMaster) i.getArgument(0)).tradeDate());
         txManager = new RecordingTransactionManager();
-        service = new ReceiptProcessingService(orderRepository, historyRepository, inboxRepository, validation, outbox, txManager.template());
+        service = new ReceiptProcessingService(orderRepository, historyRepository, inboxRepository, validation, outbox, assignment, txManager.template());
     }
 
     private InboundOrderMaster order(String ref, String status) {

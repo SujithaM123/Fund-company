@@ -113,4 +113,15 @@ public interface PositionRepository extends JpaRepository<PositionMaster, String
                                      BigDecimal sell, BigDecimal closing) {
         upsertDaily(securityId, businessDate, opening, buy, sell, closing, LocalDateTime.now());
     }
+
+    /** The most recent business date that has daily positions, or null when none exist. */
+    @Query("select max(d.businessDate) from DailyPosition d")
+    LocalDate findLatestDailyDate();
+
+    @Query("select count(d) from DailyPosition d where d.businessDate = :businessDate")
+    long countDailyPositions(@Param("businessDate") LocalDate businessDate);
+
+    default boolean dailyPositionExists(LocalDate businessDate) {
+        return countDailyPositions(businessDate) > 0;
+    }
 }

@@ -8,11 +8,11 @@ import com.dtcc.intern.demo.repository.ConfirmedOrderRepository;
 import com.dtcc.intern.demo.repository.InboundOrderRepository;
 import com.dtcc.intern.demo.repository.MasterDataRepository;
 import com.dtcc.intern.demo.repository.PositionRepository;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -32,32 +32,38 @@ public class PositionService {
     private final PositionRepository positionRepository;
     private final MasterDataRepository masterDataRepository;
     private final TransactionTemplate tx;
-    private final List<String> configuredCompleteDates;
+    private final TradingCalendarService calendar;
+    private final Clock clock;
 
     public PositionService(InboundOrderRepository orderRepository,
                            ConfirmedOrderRepository confirmedOrderRepository,
                            PositionRepository positionRepository,
                            MasterDataRepository masterDataRepository,
                            TransactionTemplate tx,
-                           @Value("${fc.daily.input-complete-dates:}") List<String> configuredCompleteDates) {
+                           TradingCalendarService calendar,
+                           Clock clock) {
         this.orderRepository = orderRepository;
         this.confirmedOrderRepository = confirmedOrderRepository;
         this.positionRepository = positionRepository;
         this.masterDataRepository = masterDataRepository;
         this.tx = tx;
-        this.configuredCompleteDates = configuredCompleteDates.stream().map(String::trim).filter(s -> !s.isEmpty()).toList();
+        this.calendar = calendar;
+        this.clock = clock;
     }
 
     /**
-     * Generates (or idempotently regenerates) the daily position row for every security. Runs
-     * only when input completeness for this exact date has been confirmed (request flag or
-     * configuration) and every order of the date, and of earlier dates, is terminal.
+     * Generates (or idempotently regenerates) the daily position row for every security of a closed trading day. The date must
+     * be a trading day whose cutoff has passed (after it no order can still be assigned to it) and every order of the date, and
+     * of earlier dates, must be CONFIRMED or REJECTED. Normally called by the scheduler, see DailyPositionAutomationService.
      * All rows are validated and written in one transaction: either every security is stored or none.
      */
-    public PhaseResult generateDailyPositions(LocalDate businessDate, boolean inputCompleteAsserted) {
-        if (!inputCompleteAsserted && !configuredCompleteDates.contains(businessDate.toString())) {
-            throw new PhaseBlockedException("Input completeness for " + businessDate + " has not been confirmed "
-                    + "(pass inputComplete=true or list the date in fc.daily.input-complete-dates)");
+    public PhaseResult generateDailyPositions(LocalDate businessDate) {
+        if (!calendar.isTradingDay(businessDate)) {
+            throw new IllegalArgumentException(businessDate + " is not a trading day (weekend or holiday): no daily positions are generated");
+        }
+        if (!calendar.cutoffPassed(businessDate, clock.instant())) {
+            throw new PhaseBlockedException("The trading day " + businessDate + " has not reached its " + calendar.cutoff() + " "
+                    + calendar.zone() + " cutoff yet");
         }
         int unresolvedEarlier = orderRepository.countUnresolvedBefore(businessDate);
         if (unresolvedEarlier > 0) {
@@ -86,7 +92,7 @@ public class PositionService {
         BigDecimal sell = confirmedOrderRepository.sumSellUnits(securityId, businessDate);
         BigDecimal currentTotal = positionRepository.sumCurrentUnitsBySecurity(securityId);
 
-        LocalDate previousDate = NavService.previousTradingDay(businessDate);
+        LocalDate previousDate = calendar.previousTradingDay(businessDate);
         Optional<DailyPosition> previous = positionRepository.findDailyPosition(securityId, previousDate);
         BigDecimal opening;
         if (previous.isPresent()) {

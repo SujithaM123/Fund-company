@@ -1,0 +1,14 @@
+# Trading holiday calendar. One holiday per line: market,yyyy-MM-dd,description. Lines starting with # are ignored.
+# Weekends are always non-trading and need no entry. Holidays that fall on a weekend are harmless.
+#
+# IMPORTANT: this file ships only the fixed-date Indian national holidays. Exchange holidays that move every year
+# (Holi, Diwali, Eid, Good Friday, ...) are NOT listed: load the official exchange circular for each year here, or point
+# fc.calendar.holiday-file at an external file (e.g. file:./config/holidays.csv). The file is read at startup.
+IN,2026-01-26,Republic Day
+IN,2026-08-15,Independence Day
+IN,2026-10-02,Gandhi Jayanti
+IN,2026-12-25,Christmas Day
+IN,2027-01-26,Republic Day
+IN,2027-08-15,Independence Day
+IN,2027-10-02,Gandhi Jayanti
+IN,2027-12-25,Christmas Day

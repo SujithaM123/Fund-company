@@ -109,6 +109,16 @@ class PostgresWorkflowTest {
     private ExecutionService execution;
     @Autowired
     private PositionService positionService;
+    @Autowired
+    private com.dtcc.intern.demo.service.TradingCalendarService calendar;
+    @Autowired
+    private com.dtcc.intern.demo.repository.InboundOrderRepository orderRepository;
+    @Autowired
+    private com.dtcc.intern.demo.repository.ConfirmedOrderRepository confirmedRepository;
+    @Autowired
+    private com.dtcc.intern.demo.repository.MasterDataRepository masterRepository;
+    @Autowired
+    private org.springframework.transaction.support.TransactionTemplate txTemplate;
     @MockitoSpyBean
     private PositionRepository positionRepository;
 
@@ -1240,7 +1250,7 @@ class PostgresWorkflowTest {
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);                                    // R1-R5 confirmed, R6 (exchange) rejected
 
-        PhaseResult result = positionService.generateDailyPositions(DATE, true);
+        PhaseResult result = positionService.generateDailyPositions(DATE);
 
         assertThat(result.counts()).containsEntry("generated", SECURITIES);
         assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", DATE)).isEqualTo(SECURITIES);
@@ -1267,13 +1277,13 @@ class PostgresWorkflowTest {
         initialNav(DATE);
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
         List<String> first = jdbc.queryForList("SELECT security_id||'|'||opening_units||'|'||buy_units||'|'||sell_units||'|'||closing_units "
                 + "FROM FC_position_daily_position_tbl WHERE business_date=? ORDER BY 1", String.class, DATE);
 
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
         execution.executeTradeDate(DATE);                                    // a duplicate execution changes nothing either
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
 
         assertThat(jdbc.queryForList("SELECT security_id||'|'||opening_units||'|'||buy_units||'|'||sell_units||'|'||closing_units "
                 + "FROM FC_position_daily_position_tbl WHERE business_date=? ORDER BY 1", String.class, DATE)).isEqualTo(first);
@@ -1289,7 +1299,7 @@ class PostgresWorkflowTest {
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);
 
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
 
         assertThat(daily(DATE, A, "sell_units")).isEqualByComparingTo("60");
         assertThat(daily(DATE, A, "buy_units")).isEqualByComparingTo("0");
@@ -1311,7 +1321,7 @@ class PostgresWorkflowTest {
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);
 
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
 
         assertThat(daily(DATE, A, "buy_units")).isEqualByComparingTo("1500");
         assertThat(daily(DATE, A, "sell_units")).isEqualByComparingTo("120");
@@ -1324,10 +1334,10 @@ class PostgresWorkflowTest {
         initialNav(DATE);
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
 
         LocalDate friday = LocalDate.of(2026, 12, 18);
-        positionService.generateDailyPositions(friday, true);                // no orders that day
+        positionService.generateDailyPositions(friday);                // no orders that day
 
         assertThat(daily(friday, A, "opening_units")).isEqualByComparingTo("1500");
         assertThat(daily(friday, A, "closing_units")).isEqualByComparingTo("1500");
@@ -1336,14 +1346,12 @@ class PostgresWorkflowTest {
     }
 
     @Test
-    void dailyPositions_areBlocked_untilInputIsCompleteAndEveryOrderIsTerminal_andWriteNothing() {
+    void dailyPositions_areBlocked_untilEveryOrderIsTerminal_andWriteNothing() {
         receipt.processTradeDate(DATE);                                      // six orders WAITING_FOR_NAV, no NAV yet
 
-        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, false)).isInstanceOf(PhaseBlockedException.class)
-                .hasMessageContaining("completeness");
-        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class)
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE)).isInstanceOf(PhaseBlockedException.class)
                 .hasMessageContaining("not yet CONFIRMED/REJECTED");
-        assertThatThrownBy(() -> positionService.generateDailyPositions(LocalDate.of(2026, 12, 18), true)).isInstanceOf(PhaseBlockedException.class);
+        assertThatThrownBy(() -> positionService.generateDailyPositions(LocalDate.of(2026, 12, 18))).isInstanceOf(PhaseBlockedException.class);
         assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date >= ?", DATE)).isZero();
     }
 
@@ -1353,7 +1361,7 @@ class PostgresWorkflowTest {
         initialNav(DATE);
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);
-        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class)
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE)).isInstanceOf(PhaseBlockedException.class)
                 .hasMessageContaining("baseline");
         assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl")).isZero();
     }
@@ -1373,28 +1381,25 @@ class PostgresWorkflowTest {
         assertThat(units("ACC0122", A)).isEqualByComparingTo("500");
         assertThat(units("ACC0122", B)).isEqualByComparingTo("200");
         assertThat(status(EX)).isEqualTo("WAITING_FOR_NAV");
-        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class);
+        assertThatThrownBy(() -> positionService.generateDailyPositions(DATE)).isInstanceOf(PhaseBlockedException.class);
         assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", DATE)).isZero();
 
         org.mockito.Mockito.reset(positionRepository);
         assertThat(execution.executeTradeDate(DATE).counts()).containsEntry("confirmed", 1);
-        positionService.generateDailyPositions(DATE, true);
+        positionService.generateDailyPositions(DATE);
         assertThat(daily(DATE, A, "closing_units")).isEqualByComparingTo("590");
         assertThat(daily(DATE, B, "closing_units")).isEqualByComparingTo("230");
         assertDailyEqualsMasterTotals(DATE);
     }
 
     @Test
-    void dailyEndpoints_generateAndQueryThePositions() throws Exception {
+    void dailyQueryEndpoint_filtersAndPages_andThereIsNoManualTrigger() throws Exception {
         initialNav(DATE);
         receipt.processTradeDate(DATE);
         execution.executeTradeDate(DATE);
 
-        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isConflict());
-        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17").param("inputComplete", "true"))
-                .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.phase").value("DAILY"))
-                .andExpect(jsonPath("$.counts.generated").value(SECURITIES));
-
+        positionService.generateDailyPositions(DATE);
+        mvc.perform(post("/api/phases/daily").param("date", "2026-12-17")).andExpect(MockMvcResultMatchers.status().isNotFound());
         mvc.perform(get("/api/query/positions/daily").param("date", "2026-12-17").param("securityId", A))
                 .andExpect(MockMvcResultMatchers.status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
                 .andExpect(jsonPath("$.items[0].securityId").value(A)).andExpect(jsonPath("$.items[0].businessDate").value("2026-12-17"))
@@ -1404,4 +1409,230 @@ class PostgresWorkflowTest {
         mvc.perform(get("/api/query/positions/daily").param("size", "3").param("page", "1")).andExpect(jsonPath("$.items.length()").value(3));
         mvc.perform(get("/api/query/positions/daily").param("date", "2026-12-25")).andExpect(jsonPath("$.totalElements").value(0));
     }
+    private String dailyRawState() {
+        return String.join(";", jdbc.queryForList("SELECT security_id||'|'||business_date||'|'||opening_units||'|'||buy_units||'|'||sell_units||'|'||closing_units||'|'||generated_at "
+                + "FROM FC_position_daily_position_tbl ORDER BY 1", String.class));
+    }
+
+    // ------------------------------------------------------------------ trading calendar at receipt and automatic daily positions
+
+    private static final LocalDate THU = LocalDate.of(2026, 12, 17);
+    private static final LocalDate FRI = LocalDate.of(2026, 12, 18);
+    private static final LocalDate MON = LocalDate.of(2026, 12, 21);
+
+    /** Re-dates an order already inserted by order(...): the requested trade date and the receipt time (local time in the calendar zone, IST). */
+    private void requested(String ref, LocalDate tradeDate, String receivedLocal) {
+        jdbc.update("UPDATE FC_inbound_orders_master_tbl SET trade_date = ?, received_at = ? WHERE reference_id = ?",
+                tradeDate, Timestamp.valueOf(receivedLocal), ref);
+    }
+
+    private LocalDate tradeDateOf(String ref) {
+        return jdbc.queryForObject("SELECT trade_date FROM FC_inbound_orders_master_tbl WHERE reference_id = ?", LocalDate.class, ref);
+    }
+
+    private com.dtcc.intern.demo.service.DailyPositionAutomationService automationAt(String utcInstant) {
+        java.time.Clock clock = Clock.fixed(Instant.parse(utcInstant), ZoneOffset.UTC);
+        PositionService service = new PositionService(orderRepository, confirmedRepository, positionRepository, masterRepository, txTemplate, calendar, clock);
+        return new com.dtcc.intern.demo.service.DailyPositionAutomationService(service, positionRepository, calendar, clock);
+    }
+
+    @Test
+    void tradeDateAssignment_appliesToPurchaseRedemptionAndExchange_acrossTheCutoffWeekendsAndHolidays() {
+        clearSeedOrders();
+        // [reference, type, requested date, received IST, expected trade date]
+        Object[][] cases = {
+                {"20261221000000401", "P01", THU, "2026-12-17 15:59:59", THU},                 // Thursday before 4 PM: same day
+                {"20261221000000402", "R01", THU, "2026-12-17 16:00:00", FRI},                 // at/after 4 PM: next trading day
+                {"20261221000000403", "E01", THU, "2026-12-17 23:30:00", FRI},
+                {"20261221000000404", "P01", FRI, "2026-12-18 17:00:00", MON},                 // Friday after 4 PM: Saturday and Sunday skipped
+                {"20261221000000405", "R01", LocalDate.of(2026, 12, 19), "2026-12-19 11:00:00", MON},    // Saturday
+                {"20261221000000406", "E01", LocalDate.of(2026, 12, 20), "2026-12-20 11:00:00", MON},    // Sunday
+                {"20261221000000407", "P01", LocalDate.of(2026, 12, 24), "2026-12-24 10:00:00", LocalDate.of(2026, 12, 24)},   // day before the holiday
+                {"20261221000000408", "R01", LocalDate.of(2026, 12, 25), "2026-12-25 11:00:00", LocalDate.of(2026, 12, 28)},   // Christmas (holiday) -> next Monday
+                {"20261221000000409", "E01", LocalDate.of(2026, 12, 24), "2026-12-24 17:00:00", LocalDate.of(2026, 12, 28)},   // after 4 PM, Friday is a holiday
+                {"20261221000000410", "P01", LocalDate.of(2026, 12, 22), "2026-12-21 10:00:00", LocalDate.of(2026, 12, 22)},   // a later valid date is kept
+                {"20261221000000411", "P01", LocalDate.of(2026, 12, 23), "2026-12-23 09:00:00", LocalDate.of(2026, 12, 23)},
+        };
+        for (Object[] c : cases) {
+            String type = (String) c[1];
+            switch (type) {
+                case "E01" -> order((String) c[0], type, "ACC0122", A, B, "10", 1);
+                case "R01" -> order((String) c[0], type, "ACC0122", A, "100", null, 1);
+                default -> order((String) c[0], type, "ACC0122", A, "10000", null, 1);
+            }
+            requested((String) c[0], (LocalDate) c[2], (String) c[3]);
+        }
+
+        for (LocalDate d : List.of(THU, FRI, LocalDate.of(2026, 12, 19), LocalDate.of(2026, 12, 20), LocalDate.of(2026, 12, 24), LocalDate.of(2026, 12, 25),
+                LocalDate.of(2026, 12, 21), LocalDate.of(2026, 12, 22), LocalDate.of(2026, 12, 23), LocalDate.of(2026, 12, 28))) {
+            receipt.processTradeDate(d);
+        }
+
+        for (Object[] c : cases) {
+            assertThat(tradeDateOf((String) c[0])).as((String) c[0] + " " + c[1] + " received " + c[3]).isEqualTo(c[4]);
+            assertThat(calendar.isTradingDay(tradeDateOf((String) c[0]))).as("never a weekend or holiday").isTrue();
+        }
+        assertThat(count("SELECT COUNT(*) FROM FC_order_status_history_tbl WHERE reference_id = ? AND remarks LIKE 'Trade date moved%'", "20261221000000402")).isEqualTo(1);
+    }
+
+    @Test
+    void movedOrder_staysReceived_thenIsValidatedOnItsNewDate() {
+        clearSeedOrders();
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);
+        requested(R1, THU, "2026-12-17 17:30:00");
+
+        PhaseResult first = receipt.processTradeDate(THU);
+
+        assertThat(first.counts()).containsEntry("reassigned", 1).containsEntry("validated", 0);
+        assertThat(status(R1)).isEqualTo("RECEIVED");
+        assertThat(tradeDateOf(R1)).isEqualTo(FRI);
+        assertThat(count("SELECT COUNT(*) FROM FC_message_outbox_tbl WHERE message_type = 'ACK'")).isZero();
+
+        assertThat(receipt.processTradeDate(FRI).counts()).containsEntry("validated", 1);
+        assertThat(status(R1)).isEqualTo("WAITING_FOR_NAV");
+        assertThat(receipt.processTradeDate(THU).counts()).containsEntry("reassigned", 0);             // nothing left on the old date
+    }
+
+    @Test
+    void closedTradingDay_takesNoMoreOrders() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        automationAt("2026-12-17T10:30:00Z").generateDue();                                          // 16:00 IST: the 17th is closed and generated
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", THU)).isEqualTo(SECURITIES);
+
+        order(R1 + "9", "P01", "ACC0122", A, "1000", null, 1);                                        // a late order that still asks for the 17th
+        requested(R1 + "9", THU, "2026-12-17 09:00:00");
+        receipt.processTradeDate(THU);
+
+        assertThat(tradeDateOf(R1 + "9")).as("the 17th already has its daily position").isEqualTo(FRI);
+    }
+
+    @Test
+    void automaticDaily_generatesAfterTheCutoff_onceAllOrdersAreTerminal_andIsIdempotent() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        assertThat(automationAt("2026-12-17T10:29:00Z").generateDue()).as("15:59 IST: day still open").isEmpty();
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", THU)).isZero();
+
+        List<PhaseResult> results = automationAt("2026-12-17T10:30:00Z").generateDue();               // 16:00 IST
+        assertThat(results).hasSize(1);
+        assertThat(results.get(0).status()).isEqualTo(PhaseResult.COMPLETED);
+        assertThat(daily(THU, A, "opening_units")).isEqualByComparingTo("650");
+        assertThat(daily(THU, A, "closing_units")).isEqualByComparingTo("1500");
+        assertDailyEqualsMasterTotals(THU);
+
+        String state = dailyRawState();
+        assertThat(automationAt("2026-12-17T11:00:00Z").generateDue()).as("a retry finds nothing left to do").isEmpty();
+        assertThat(automationAt("2026-12-17T11:05:00Z").generateDue()).isEmpty();                   // a "restarted" instance
+        assertThat(dailyRawState()).as("no duplicates, no rewrite").isEqualTo(state);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", THU)).isEqualTo(SECURITIES);
+    }
+
+    @Test
+    void automaticDaily_waitsWhileOrdersAreStillProcessing_thenGeneratesOnce() {
+        receipt.processTradeDate(DATE);                                                              // six orders WAITING_FOR_NAV: no NAV, not terminal
+
+        List<PhaseResult> waiting = automationAt("2026-12-17T10:31:00Z").generateDue();
+        assertThat(waiting).hasSize(1);
+        assertThat(waiting.get(0).status()).isEqualTo(PhaseResult.BLOCKED);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", THU)).isZero();
+        assertThat(automationAt("2026-12-17T10:36:00Z").generateDue().get(0).status()).as("still retrying").isEqualTo(PhaseResult.BLOCKED);
+
+        initialNav(DATE);
+        execution.executeTradeDate(DATE);
+        assertThat(automationAt("2026-12-17T10:41:00Z").generateDue().get(0).status()).isEqualTo(PhaseResult.COMPLETED);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date = ?", THU)).isEqualTo(SECURITIES);
+        assertDailyEqualsMasterTotals(THU);
+    }
+
+    @Test
+    void automaticDaily_rejectedOrdersAreExcluded_andNextDayOrdersStayOutOfTheClosedDay() {
+        initialNav(DATE);
+        order(R1 + "8", "P01", "ACC0122", A, "1000", null, 1);                                        // received after the 4 PM cutoff
+        requested(R1 + "8", THU, "2026-12-17 18:00:00");
+        receipt.processTradeDate(THU);                                                               // six seed orders validated; the late one moves to the 18th
+        execution.executeTradeDate(THU);                                                             // R6 (exchange) is rejected
+
+        automationAt("2026-12-17T20:00:00Z").generateDue();
+
+        assertThat(status(R6)).isEqualTo("REJECTED");
+        assertThat(daily(THU, B, "buy_units")).as("rejected exchange adds nothing").isEqualByComparingTo("0");
+        assertThat(daily(THU, A, "buy_units")).as("the after-cutoff purchase is not in the 17th").isEqualByComparingTo("1000");
+        assertThat(status(R1 + "8")).isEqualTo("RECEIVED");
+        assertThat(tradeDateOf(R1 + "8")).isEqualTo(FRI);
+        assertThat(daily(THU, A, "closing_units")).isEqualByComparingTo("1500");
+        assertDailyEqualsMasterTotals(THU);
+
+        // the 18th picks the late order up: opening = the 17th's closing
+        receipt.processTradeDate(FRI);
+        execution.executeTradeDate(FRI);
+        setNav(FRI, A, new BigDecimal("10"));
+        execution.executeTradeDate(FRI);
+        automationAt("2026-12-18T11:00:00Z").generateDue();
+        assertThat(daily(FRI, A, "opening_units")).isEqualByComparingTo(daily(THU, A, "closing_units"));
+        assertThat(daily(FRI, A, "buy_units")).isEqualByComparingTo("100");                           // 1000 / NAV 10
+        assertDailyEqualsMasterTotals(FRI);
+    }
+
+    @Test
+    void automaticDaily_skipsWeekendsAndHolidays_andCatchesUpAfterMissedRuns() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        BigDecimal thursdayClosing = new BigDecimal("1500");
+
+        // the application was down from Thursday evening until Monday 28 December 17:00 IST; Friday 25th is a holiday
+        List<PhaseResult> results = automationAt("2026-12-28T11:30:00Z").generateDue();
+
+        List<LocalDate> generated = jdbc.queryForList("SELECT DISTINCT business_date FROM FC_position_daily_position_tbl WHERE business_date > ? ORDER BY 1",
+                LocalDate.class, PREVIOUS);
+        assertThat(generated).containsExactly(THU, FRI, MON, LocalDate.of(2026, 12, 22), LocalDate.of(2026, 12, 23), LocalDate.of(2026, 12, 24),
+                LocalDate.of(2026, 12, 28));                                                       // no 19, 20 (weekend), 25 (holiday), 26, 27 (weekend)
+        assertThat(results).hasSize(7).allSatisfy(r -> assertThat(r.status()).isEqualTo(PhaseResult.COMPLETED));
+        assertThat(daily(LocalDate.of(2026, 12, 28), A, "opening_units")).as("Monday opens with Thursday 24th's closing, the holiday skipped")
+                .isEqualByComparingTo(daily(LocalDate.of(2026, 12, 24), A, "closing_units")).isEqualByComparingTo(thursdayClosing);
+        assertThat(daily(MON, A, "opening_units")).as("Monday 21st opens with Friday's closing").isEqualByComparingTo(daily(FRI, A, "closing_units"));
+        assertDailyEqualsMasterTotals(LocalDate.of(2026, 12, 28));
+        assertThat(automationAt("2026-12-28T11:35:00Z").generateDue()).isEmpty();
+
+        // and nothing happens on a non-trading day
+        assertThat(automationAt("2026-12-29T06:00:00Z").generateDue()).as("Tuesday before the cutoff: the 28th is already done").isEmpty();
+    }
+
+    @Test
+    void automaticDaily_onAHoliday_andOnAWeekend_generatesNothingNew() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        automationAt("2026-12-24T11:30:00Z").generateDue();                                          // Thursday 24th 17:00 IST: everything up to the 24th
+
+        assertThat(automationAt("2026-12-25T12:00:00Z").generateDue()).as("Christmas").isEmpty();
+        assertThat(automationAt("2026-12-26T12:00:00Z").generateDue()).as("Saturday").isEmpty();
+        assertThat(automationAt("2026-12-27T12:00:00Z").generateDue()).as("Sunday").isEmpty();
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE business_date IN (?,?,?)",
+                LocalDate.of(2026, 12, 25), LocalDate.of(2026, 12, 26), LocalDate.of(2026, 12, 27))).isZero();
+    }
+
+    @Test
+    void automaticDaily_exchangeAndRedemption_flowIntoDailyAndStayConsistentWithPositions() {
+        clearSeedOrders();
+        initialNav(DATE);
+        order(R1, "P01", "ACC0122", A, "10000", null, 1);                                             // +1000 A
+        order(R2, "R01", "ACC0122", A, "500", null, 2);                                               // -50 A
+        order(EX, "E01", "ACC0122", A, B, "60", 3);                                                   // -60 A, +30 B
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        automationAt("2026-12-17T10:30:00Z").generateDue();
+
+        assertThat(daily(THU, A, "buy_units")).isEqualByComparingTo("1000");
+        assertThat(daily(THU, A, "sell_units")).isEqualByComparingTo("110");
+        assertThat(daily(THU, B, "buy_units")).isEqualByComparingTo("30");
+        assertDailyEqualsMasterTotals(THU);
+        assertThat(count("SELECT COUNT(*) FROM FC_position_daily_position_tbl WHERE closing_units <> opening_units + buy_units - sell_units")).isZero();
+    }
+
 }

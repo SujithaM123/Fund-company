@@ -32,13 +32,14 @@ public class ReceiptProcessingService {
 
     private static final Logger log = LoggerFactory.getLogger(ReceiptProcessingService.class);
 
-    public enum Outcome { VALIDATED, REJECTED, SKIPPED }
+    public enum Outcome { VALIDATED, REJECTED, SKIPPED, REASSIGNED }
 
     private final InboundOrderRepository orderRepository;
     private final OrderStatusHistoryRepository historyRepository;
     private final MessageInboxRepository inboxRepository;
     private final ReceiptValidationService validationService;
     private final OutboxService outboxService;
+    private final TradeDateAssignmentService tradeDateAssignment;
     private final TransactionTemplate tx;
 
     public ReceiptProcessingService(InboundOrderRepository orderRepository,
@@ -46,12 +47,14 @@ public class ReceiptProcessingService {
                                     MessageInboxRepository inboxRepository,
                                     ReceiptValidationService validationService,
                                     OutboxService outboxService,
+                                    TradeDateAssignmentService tradeDateAssignment,
                                     TransactionTemplate tx) {
         this.orderRepository = orderRepository;
         this.historyRepository = historyRepository;
         this.inboxRepository = inboxRepository;
         this.validationService = validationService;
         this.outboxService = outboxService;
+        this.tradeDateAssignment = tradeDateAssignment;
         this.tx = tx;
     }
 
@@ -67,6 +70,7 @@ public class ReceiptProcessingService {
         int validated = 0;
         int rejected = 0;
         int skipped = 0;
+        int reassigned = 0;
         List<String> messages = new ArrayList<>();
         Set<String> failedMessages = new LinkedHashSet<>();
         for (InboundOrderMaster candidate : candidates) {
@@ -75,6 +79,7 @@ public class ReceiptProcessingService {
                     case VALIDATED -> validated++;
                     case REJECTED -> rejected++;
                     case SKIPPED -> skipped++;
+                    case REASSIGNED -> reassigned++;
                 }
             } catch (RuntimeException e) {
                 log.error("Receipt processing failed for {} - rolled back, will be retried on the next run", candidate.referenceId(), e);
@@ -90,8 +95,10 @@ public class ReceiptProcessingService {
         counts.put("validated", validated);
         counts.put("rejected", rejected);
         counts.put("skipped", skipped);
-        counts.put("failed", failedMessages.isEmpty() ? 0 : candidates.size() - validated - rejected - skipped);
-        messages.add(0, validated + " validated, " + rejected + " rejected, " + skipped + " already processed");
+        counts.put("reassigned", reassigned);
+        counts.put("failed", failedMessages.isEmpty() ? 0 : candidates.size() - validated - rejected - skipped - reassigned);
+        messages.add(0, validated + " validated, " + rejected + " rejected, " + skipped + " already processed"
+                + (reassigned > 0 ? ", " + reassigned + " moved to their valid trade date" : ""));
         return new PhaseResult("RECEIPT", tradeDate, counts.get("failed") > 0 ? PhaseResult.PARTIAL : PhaseResult.COMPLETED, counts, messages);
     }
 
@@ -105,6 +112,15 @@ public class ReceiptProcessingService {
                 .orElseThrow(() -> new IllegalStateException("Order disappeared mid-run: " + referenceId));
         if (!OrderStatus.RECEIVED.name().equals(master.status())) {
             return Outcome.SKIPPED;
+        }
+        // Trading calendar first, separate from the business rules: an order never stays on a weekend, a holiday, a closed
+        // day or a date its receipt time (cutoff) does not allow. It keeps status RECEIVED and is processed on its new date.
+        LocalDate assigned = tradeDateAssignment.assign(master);
+        if (!assigned.equals(master.tradeDate())) {
+            orderRepository.updateTradeDate(referenceId, assigned);
+            historyRepository.append(referenceId, OrderStatus.RECEIVED.name(), "Trade date moved from " + master.tradeDate() + " to " + assigned
+                    + " (received " + master.receivedAt() + ", non-trading day or after the cutoff)");
+            return Outcome.REASSIGNED;
         }
         historyRepository.append(referenceId, OrderStatus.RECEIVED.name(), "Order received for receipt validation");
 

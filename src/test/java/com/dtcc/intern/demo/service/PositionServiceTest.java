@@ -13,9 +13,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,13 +53,37 @@ class PositionServiceTest {
         positions = mock(PositionRepository.class);
         masterData = mock(MasterDataRepository.class);
         txManager = new RecordingTransactionManager();
-        service = new PositionService(orders, confirmed, positions, masterData, txManager.template(), List.of());
+        service = service(Instant.parse("2027-01-02T00:00:00Z"));
         when(masterData.findAllSecurities()).thenReturn(List.of(security("S1"), security("S2")));
         for (String s : List.of("S1", "S2")) {
             when(confirmed.sumBuyUnits(s, DATE)).thenReturn(BigDecimal.ZERO);
             when(confirmed.sumSellUnits(s, DATE)).thenReturn(BigDecimal.ZERO);
             when(positions.sumCurrentUnitsBySecurity(s)).thenReturn(BigDecimal.ZERO);
         }
+    }
+
+    private static final TradingCalendarService CALENDAR = TradingCalendarService.of("IN",
+            Set.of(LocalDate.of(2026, 12, 25), LocalDate.of(2026, 12, 28)), ZoneId.of("Asia/Kolkata"), LocalTime.of(16, 0));
+
+    private PositionService service(Instant now) {
+        return new PositionService(orders, confirmed, positions, masterData, txManager.template(), CALENDAR, Clock.fixed(now, ZoneOffset.UTC));
+    }
+
+    @Test
+    void openingComesFromThePreviousTradingDay_skippingWeekendsAndHolidays() {
+        LocalDate tuesday = LocalDate.of(2026, 12, 29);                  // Fri 25 and Mon 28 are holidays
+        LocalDate thursday = LocalDate.of(2026, 12, 24);
+        for (String s : List.of("S1", "S2")) {
+            when(confirmed.sumBuyUnits(s, tuesday)).thenReturn(d("10"));
+            when(confirmed.sumSellUnits(s, tuesday)).thenReturn(d("4"));
+            when(positions.findDailyPosition(s, thursday)).thenReturn(Optional.of(
+                    new DailyPosition(s, thursday, d("100"), BigDecimal.ZERO, BigDecimal.ZERO, d("100"), LocalDateTime.now())));
+            when(positions.sumCurrentUnitsBySecurity(s)).thenReturn(d("106"));
+        }
+
+        service.generateDailyPositions(tuesday);
+
+        verify(positions).upsertDailyPosition(eq("S1"), eq(tuesday), argEq("100"), argEq("10"), argEq("4"), argEq("106"));
     }
 
     private static Security security(String id) {
@@ -82,7 +112,7 @@ class PositionServiceTest {
         when(confirmed.sumSellUnits("S2", DATE)).thenReturn(d("75.5"));
         when(positions.sumCurrentUnitsBySecurity("S2")).thenReturn(d("154.5"));
 
-        PhaseResult result = service.generateDailyPositions(DATE, true);
+        PhaseResult result = service.generateDailyPositions(DATE);
 
         assertThat(result.counts()).containsEntry("generated", 2);
         verify(positions).upsertDailyPosition(eq("S1"), eq(DATE), argEq("650"), argEq("1000"), argEq("150"), argEq("1500"));
@@ -102,37 +132,43 @@ class PositionServiceTest {
             when(positions.sumCurrentUnitsBySecurity(s)).thenReturn(d("5"));
         }
 
-        service.generateDailyPositions(monday, true);
+        service.generateDailyPositions(monday);
 
         verify(positions).upsertDailyPosition(eq("S1"), eq(monday), argEq("5"), argEq("0"), argEq("0"), argEq("5"));
     }
 
+
     @Test
-    void blockedUntilInputCompletenessIsConfirmedForThatDate() {
-        assertThatThrownBy(() -> service.generateDailyPositions(DATE, false))
-                .isInstanceOf(PhaseBlockedException.class).hasMessageContaining("completeness");
+    void blockedUntilTheTradingDaysCutoffHasPassed() {
+        // 15:59 IST on the trade date is still open; 16:00 IST closes it
+        LocalDate open = LocalDate.of(2026, 12, 17);
+        PositionService early = service(Instant.parse("2026-12-17T10:29:00Z"));      // 15:59 IST
+        assertThatThrownBy(() -> early.generateDailyPositions(open)).isInstanceOf(PhaseBlockedException.class).hasMessageContaining("cutoff");
+        verify(positions, never()).upsertDailyPosition(anyString(), any(), any(), any(), any(), any());
+
+        previousClosing("S1", "0"); previousClosing("S2", "0");
+        service(Instant.parse("2026-12-17T10:30:00Z")).generateDailyPositions(open);  // 16:00 IST
+        verify(positions).upsertDailyPosition(eq("S1"), eq(open), any(), any(), any(), any());
+    }
+
+    @Test
+    void weekendsAndHolidaysNeverGetDailyPositions() {
+        assertThatThrownBy(() -> service.generateDailyPositions(LocalDate.of(2026, 12, 19))).isInstanceOf(IllegalArgumentException.class);   // Saturday
+        assertThatThrownBy(() -> service.generateDailyPositions(LocalDate.of(2026, 12, 20))).isInstanceOf(IllegalArgumentException.class);   // Sunday
+        assertThatThrownBy(() -> service.generateDailyPositions(LocalDate.of(2026, 12, 25))).isInstanceOf(IllegalArgumentException.class);   // holiday
         verify(positions, never()).upsertDailyPosition(anyString(), any(), any(), any(), any(), any());
     }
-
-    @Test
-    void completenessCanComeFromConfigurationForOneSpecificDateOnly() {
-        PositionService configured = new PositionService(orders, confirmed, positions, masterData, txManager.template(), List.of("2026-12-17"));
-        previousClosing("S1", "0"); previousClosing("S2", "0");
-        configured.generateDailyPositions(DATE, false);
-        assertThatThrownBy(() -> configured.generateDailyPositions(LocalDate.of(2026, 12, 18), false)).isInstanceOf(PhaseBlockedException.class);
-    }
-
     @Test
     void blockedWhileAnyOrderOfTheDateIsNotTerminal() {
         when(orders.countNonTerminalForDate(DATE)).thenReturn(1);
-        assertThatThrownBy(() -> service.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class);
+        assertThatThrownBy(() -> service.generateDailyPositions(DATE)).isInstanceOf(PhaseBlockedException.class);
         verify(positions, never()).upsertDailyPosition(anyString(), any(), any(), any(), any(), any());
     }
 
     @Test
     void blockedWhileEarlierDatesAreUnresolved() {
         when(orders.countUnresolvedBefore(DATE)).thenReturn(3);
-        assertThatThrownBy(() -> service.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class);
+        assertThatThrownBy(() -> service.generateDailyPositions(DATE)).isInstanceOf(PhaseBlockedException.class);
     }
 
     @Test
@@ -140,7 +176,7 @@ class PositionServiceTest {
         previousClosing("S1", "650"); previousClosing("S2", "0");
         when(positions.sumCurrentUnitsBySecurity("S1")).thenReturn(d("700"));     // master says 700, daily would say 650
 
-        assertThatThrownBy(() -> service.generateDailyPositions(DATE, true))
+        assertThatThrownBy(() -> service.generateDailyPositions(DATE))
                 .isInstanceOf(PhaseBlockedException.class).hasMessageContaining("does not match");
         assertThat(txManager.rolledBack).isEqualTo(1);
         assertThat(txManager.committed).isZero();
@@ -150,7 +186,7 @@ class PositionServiceTest {
     void missingBaseline_isAcceptedOnlyWhenOpeningIsVerifiablyZero() {
         when(positions.findDailyPosition(anyString(), eq(PREVIOUS))).thenReturn(Optional.empty());
         // holdings 0, no trades -> implied opening zero -> accepted
-        service.generateDailyPositions(DATE, true);
+        service.generateDailyPositions(DATE);
         verify(positions).upsertDailyPosition(eq("S1"), eq(DATE), argEq("0"), argEq("0"), argEq("0"), argEq("0"));
     }
 
@@ -158,7 +194,7 @@ class PositionServiceTest {
     void missingBaseline_withNonZeroImpliedOpening_asksForABaseline() {
         when(positions.findDailyPosition(anyString(), eq(PREVIOUS))).thenReturn(Optional.empty());
         when(positions.sumCurrentUnitsBySecurity("S1")).thenReturn(d("40"));
-        assertThatThrownBy(() -> service.generateDailyPositions(DATE, true))
+        assertThatThrownBy(() -> service.generateDailyPositions(DATE))
                 .isInstanceOf(PhaseBlockedException.class).hasMessageContaining("baseline");
     }
 
@@ -168,7 +204,7 @@ class PositionServiceTest {
         when(confirmed.existsConfirmedAfter(DATE)).thenReturn(true);
         when(positions.sumCurrentUnitsBySecurity("S1")).thenReturn(d("9999"));    // later trades changed holdings
 
-        service.generateDailyPositions(DATE, true);                                // no cross-check against current holdings
+        service.generateDailyPositions(DATE);                                // no cross-check against current holdings
 
         verify(positions).upsertDailyPosition(eq("S1"), eq(DATE), argEq("650"), argEq("0"), argEq("0"), argEq("650"));
     }
@@ -177,14 +213,14 @@ class PositionServiceTest {
     void historicalDate_withoutBaseline_isBlockedWhenLaterTradesExist() {
         when(confirmed.existsConfirmedAfter(DATE)).thenReturn(true);
         when(positions.findDailyPosition(anyString(), eq(PREVIOUS))).thenReturn(Optional.empty());
-        assertThatThrownBy(() -> service.generateDailyPositions(DATE, true)).isInstanceOf(PhaseBlockedException.class);
+        assertThatThrownBy(() -> service.generateDailyPositions(DATE)).isInstanceOf(PhaseBlockedException.class);
     }
 
     @Test
     void repeatedGeneration_upsertsTheSameRowsInsteadOfAddingMore() {
         previousClosing("S1", "0"); previousClosing("S2", "0");
-        service.generateDailyPositions(DATE, true);
-        service.generateDailyPositions(DATE, true);
+        service.generateDailyPositions(DATE);
+        service.generateDailyPositions(DATE);
         verify(positions, org.mockito.Mockito.times(2)).upsertDailyPosition(eq("S1"), eq(DATE), any(), any(), any(), any());
     }
 
