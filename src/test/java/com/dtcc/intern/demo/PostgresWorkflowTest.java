@@ -1121,4 +1121,96 @@ class PostgresWorkflowTest {
                 .andExpect(jsonPath("$.items.length()").value(1)).andExpect(jsonPath("$.totalPages").value(2));
         mvc.perform(get("/api/query/positions").param("page", "-1")).andExpect(MockMvcResultMatchers.status().isBadRequest());
     }
+
+    // ------------------------------------------------------------------ order-specific JSON: optional fields are omitted, never null
+
+    private String json(String url, String... params) throws Exception {
+        var req = get(url);
+        for (int i = 0; i < params.length; i += 2) {
+            req = req.param(params[i], params[i + 1]);
+        }
+        return mvc.perform(req).andExpect(MockMvcResultMatchers.status().isOk()).andReturn().getResponse().getContentAsString();
+    }
+
+    private static void hasKeys(String body, String... keys) {
+        for (String k : keys) {
+            assertThat(body).as("present: " + k).contains("\"" + k + "\":");
+        }
+    }
+
+    private static void lacksKeys(String body, String... keys) {
+        for (String k : keys) {
+            assertThat(body).as("absent: " + k).doesNotContain("\"" + k + "\"");
+        }
+        assertThat(body).as("no null values").doesNotContain(":null");
+    }
+
+    @Test
+    void orderAndConfirmationJson_containOnlyTheFieldsOfTheirOrderType_forAllFiveOrderTypes() throws Exception {
+        clearSeedOrders();
+        initialNav(DATE);
+        String p01 = "20261221000000301", r01 = "20261221000000302", r02 = "20261221000000303", r03 = "20261221000000304";
+        order(EX, "E01", "ACC0122", A, B, "60", 1);
+        order(p01, "P01", "ACC0122", A, "10000", null, 2);
+        order(r01, "R01", "ACC0122", A, "100", null, 3);
+        order(r02, "R02", "ACC0122", B, "10", null, 4);
+        order(r03, "R03", "ACC0122", B, "0", null, 5);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+        for (String ref : List.of(EX, p01, r01, r02, r03)) {
+            assertThat(status(ref)).as(ref).isEqualTo("CONFIRMED");
+        }
+
+        // inbound orders
+        String body = json("/api/query/orders/" + p01);
+        hasKeys(body, "referenceId", "orderTypeCode", "distAccId", "securityId", "tradeDate", "status", "amount", "currencyCode");
+        lacksKeys(body, "shares", "destinationSecurityId");
+        body = json("/api/query/orders/" + r01);
+        hasKeys(body, "amount", "currencyCode");
+        lacksKeys(body, "shares", "destinationSecurityId");
+        body = json("/api/query/orders/" + r02);
+        hasKeys(body, "shares");
+        lacksKeys(body, "amount", "currencyCode", "destinationSecurityId");
+        body = json("/api/query/orders/" + r03);
+        hasKeys(body, "referenceId", "orderTypeCode", "status");
+        lacksKeys(body, "amount", "currencyCode", "shares", "destinationSecurityId");
+        body = json("/api/query/orders/" + EX);
+        hasKeys(body, "shares", "destinationSecurityId");
+        lacksKeys(body, "amount", "currencyCode");
+        lacksKeys(json("/api/query/orders", "date", "2026-12-17", "status", "CONFIRMED").replace("\"amount\"", "").replace("\"currencyCode\"", "")
+                .replace("\"shares\"", "").replace("\"destinationSecurityId\"", ""));     // the list has no nulls either
+
+        // confirmations: nav, units and amount always; destination fields only for the exchange
+        for (String ref : List.of(p01, r01, r02, r03)) {
+            body = json("/api/query/confirmed-orders", "referenceId", ref);
+            hasKeys(body, "nav", "units", "amount", "confirmedAt", "tradeDate");
+            lacksKeys(body, "destinationSecurityId", "destinationNav", "destinationUnits");
+        }
+        body = json("/api/query/confirmed-orders", "referenceId", EX);
+        hasKeys(body, "nav", "units", "amount", "destinationSecurityId", "destinationNav", "destinationUnits");
+    }
+
+    @Test
+    void outboxPayloadContracts_carryReferenceAccountSecurityOrderAndTradeDate_forAckRejectionAndConfirmation() {
+        initialNav(DATE);
+        receipt.processTradeDate(DATE);
+        execution.executeTradeDate(DATE);
+
+        String common = "\"eventId\"|\"eventType\"|\"referenceId\"|\"batchId\"|\"messageId\"|\"orderTypeCode\"|\"distAccId\"|\"securityId\"|\"tradeDate\"|\"status\"";
+        for (String type : List.of("ACK", "REJECTION", "CONFIRMATION")) {
+            List<String> payloads = jdbc.queryForList("SELECT payload FROM FC_message_outbox_tbl WHERE message_type=?", String.class, type);
+            assertThat(payloads).as(type).isNotEmpty();
+            for (String p : payloads) {
+                for (String key : common.split("[|]")) {
+                    assertThat(p).as(type + " has " + key).contains(key + ":");
+                }
+                assertThat(p).as(type).contains("\"eventType\":\"" + type + "\"");
+            }
+        }
+        assertThat(jdbc.queryForList("SELECT payload FROM FC_message_outbox_tbl WHERE message_type='REJECTION'", String.class).get(0))
+                .contains("\"stage\":").contains("\"errorCode\":").contains("\"reason\":");
+        for (String p : jdbc.queryForList("SELECT payload FROM FC_message_outbox_tbl WHERE message_type='CONFIRMATION'", String.class)) {
+            assertThat(p).contains("\"nav\":").contains("\"units\":").contains("\"amount\":").doesNotContain(":null");
+        }
+    }
 }

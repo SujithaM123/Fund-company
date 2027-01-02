@@ -1,5 +1,7 @@
 package com.dtcc.intern.demo.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -18,8 +20,8 @@ public record ConfirmationResponse(
         BigDecimal units,
         BigDecimal amount,
         LocalDateTime confirmedAt,
-        String destinationSecurityId,
-        BigDecimal destinationNav,
-        BigDecimal destinationUnits
+        @JsonInclude(JsonInclude.Include.NON_NULL) String destinationSecurityId,
+        @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal destinationNav,
+        @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal destinationUnits
 ) {
 }
